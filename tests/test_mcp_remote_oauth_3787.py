@@ -75,6 +75,12 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setattr(rr, "ATS_URL", "http://127.0.0.1:8400")
     monkeypatch.setattr(rr, "ECHO_URL", "http://127.0.0.1:8309")
     monkeypatch.setattr(rr, "_inner_transport", Up())
+    comparison = tmp_path / "COMPARISON.md"
+    raw = ("PRIVATE historical prose\n<!-- tower-connector:comparison-begin -->\n"
+           "Ordinary FLUX comparison ran the FLUX UNet.\n"
+           "<!-- tower-connector:comparison-end -->\nPRIVATE appendix\n")
+    comparison.write_text(raw)
+    monkeypatch.setattr(rr.remote_diagnostics, "COMPARISON_PATH", comparison)
     monkeypatch.setattr(rr.remote_coordination, "_sender", lambda actor: {
         "oauth:tower-chatgpt": (SENDER, "test-sender-capability"),
         "oauth:tower-claude": (CLAUDE_SENDER, "claude-sender-capability"),
@@ -88,6 +94,7 @@ def env(monkeypatch, tmp_path):
     server = oa.OAuthServer({CID: {"secret_sha256": hashlib.sha256(SECRET.encode()).hexdigest()}},
                             store, audit=audit)
     return {"server": server, "store": store, "now": now, "audit": tmp_path / "audit.jsonl",
+            "comparison": comparison,
             "tokens": tmp_path / "oauth-tokens.json"}
 
 
@@ -222,7 +229,14 @@ async def test_full_flow_then_mcp_call_as_the_oauth_client(env, basic):
         assert t["token_type"] == "Bearer" and t["scope"] == oa.SCOPE and t["refresh_token"]
         lst = await mcp(c, t["access_token"])
         names = {tool["name"] for tool in lst.json()["result"]["tools"]}
-        assert lst.status_code == 200 and len(names) == 26
+        assert lst.status_code == 200 and len(names) == 27
+        comparison_args = {"name": "production_capability_comparison", "arguments": {}}
+        excerpt = await mcp(c, t["access_token"], "tools/call", comparison_args)
+        assert not excerpt.json()["result"]["isError"]
+        assert "Ordinary FLUX comparison ran the FLUX UNet." in excerpt.text
+        assert hashlib.sha256(env["comparison"].read_bytes()).hexdigest() in excerpt.text
+        assert "PRIVATE" not in excerpt.text and str(env["comparison"]) not in excerpt.text
+        assert (await mcp(c, BEARER, "tools/call", comparison_args)).json()["result"]["isError"]
         assert "release_evidence" in names
         reviewed = await mcp(c, t["access_token"], "tools/call", {
             "name": "release_evidence", "arguments": {"review_id": TARGET},
@@ -482,7 +496,7 @@ async def test_claude_client_full_flow(env):
                                                "resource": oa.resource()})
         assert r.status_code == 200
         lst = await mcp(c, r.json()["access_token"])
-        assert len(lst.json()["result"]["tools"]) == 26
+        assert len(lst.json()["result"]["tools"]) == 27
         released = await mcp(c, r.json()["access_token"], "tools/call", {
             "name": "release_evidence", "arguments": {"unit": "anime-studio.service", "limit": 2},
         })

@@ -1,7 +1,12 @@
-"""Bounded event metadata from the existing system journal."""
+"""Bounded journal, release and production comparison metadata."""
 
+import asyncio
+import hashlib
 import json
+import os
+from pathlib import Path
 import re
+import stat
 import uuid
 
 from . import remote_tower
@@ -31,6 +36,41 @@ RELEASE_TOOL = remote_tower._tool(
      "limit": {"type": "integer", "minimum": 1, "maximum": 10}}, [],
 )
 _SHA = re.compile(r"[a-f0-9]{7,64}")
+COMPARISON_TOOL = remote_tower._tool(
+    "production_capability_comparison",
+    "Read the metadata excerpt marked for connector use in Tower's shared production comparison.",
+    {},
+)
+COMPARISON_PATH = Path("/opt/tower-evidence/production_capability_comparison/COMPARISON.md")
+_COMPARISON_START = "<!-- tower-connector:comparison-begin -->"
+_COMPARISON_END = "<!-- tower-connector:comparison-end -->"
+_MAX_COMPARISON_BYTES = 256 * 1024
+_MAX_COMPARE_EXCERPT = 12_000
+
+
+def _read_production_comparison() -> dict:
+    with os.fdopen(os.open(COMPARISON_PATH, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise remote_tower.BadArgument("The shared comparison is unavailable.")
+        raw = stream.read(_MAX_COMPARISON_BYTES + 1)
+    if len(raw) > _MAX_COMPARISON_BYTES:
+        raise remote_tower.BadArgument("The shared comparison exceeds its read limit.")
+    doc = raw.decode("utf-8")
+    if doc.count(_COMPARISON_START) != 1 or doc.count(_COMPARISON_END) != 1:
+        raise remote_tower.BadArgument("The shared comparison has no unique connector excerpt.")
+    excerpt, marker, _ = doc.split(_COMPARISON_START, 1)[1].partition(_COMPARISON_END)
+    if not marker or not excerpt.strip() or len(excerpt) > _MAX_COMPARE_EXCERPT:
+        raise remote_tower.BadArgument("The connector excerpt is empty or exceeds its read limit.")
+    return {"source_sha256": hashlib.sha256(raw).hexdigest(),
+            "evidence": remote_tower.scrub(excerpt.strip())}
+
+
+async def production_comparison():
+    try:
+        metadata = await asyncio.to_thread(_read_production_comparison)
+    except (OSError, UnicodeError):
+        raise remote_tower.BadArgument("The shared comparison is unavailable.") from None
+    return remote_tower._out("Shared production capability comparison", metadata)
 
 
 def _revision(value):

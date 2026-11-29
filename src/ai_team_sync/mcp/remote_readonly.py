@@ -310,7 +310,7 @@ TOOL_ARG_KEYS[remote_comfy.TOOL.name] = frozenset({"backend"})
 TOOL_SCHEMAS[remote_comfy.TOOL.name] = remote_comfy.TOOL.inputSchema
 for _tool in (remote_coordination.TOOL, remote_coordination.INBOX_TOOL, remote_coordination.ACK_TOOL,
               remote_diagnostics.TOOL,
-              remote_diagnostics.RELEASE_TOOL, remote_media_probe.TOOL):
+              remote_diagnostics.RELEASE_TOOL, remote_diagnostics.COMPARISON_TOOL, remote_media_probe.TOOL):
     TOOL_ARG_KEYS[_tool.name] = frozenset(_tool.inputSchema["properties"])
     TOOL_SCHEMAS[_tool.name] = _tool.inputSchema
 
@@ -473,7 +473,8 @@ def build_server() -> Server:
     async def list_tools() -> list[Tool]:
         extra = ([remote_coordination.TOOL, remote_coordination.INBOX_TOOL, remote_coordination.ACK_TOOL,
                   remote_comfy.TOOL,
-                  remote_diagnostics.TOOL, remote_diagnostics.RELEASE_TOOL, remote_media_probe.TOOL]
+                  remote_diagnostics.TOOL, remote_diagnostics.RELEASE_TOOL,
+                  remote_diagnostics.COMPARISON_TOOL, remote_media_probe.TOOL]
                  if _caller(server) in external_reviewer.REVIEWERS else [])
         return [*READONLY_TOOLS, *extra]
 
@@ -492,8 +493,10 @@ def build_server() -> Server:
         ack = reviewer and name == remote_coordination.ACK_TOOL.name
         logs = reviewer and name == remote_diagnostics.TOOL.name
         release = reviewer and name == remote_diagnostics.RELEASE_TOOL.name
+        comparison = reviewer and name == remote_diagnostics.COMPARISON_TOOL.name
         media_probe = reviewer and name == remote_media_probe.TOOL.name
-        listed = name in READONLY_TOOL_NAMES or comfy or note or inbox or ack or logs or release or media_probe
+        listed = (name in READONLY_TOOL_NAMES or comfy or note or inbox or ack or logs or release
+                  or comparison or media_probe)
         a = arguments if isinstance(arguments, dict) else {}
         started = time.monotonic()
         entry: dict[str, Any] = {"client": client}
@@ -551,6 +554,8 @@ def build_server() -> Server:
                         result = await remote_diagnostics.service_log_summary(a)
                     elif release:
                         result = await remote_diagnostics.release_evidence(c, ATS_URL, a)
+                    elif comparison:
+                        result = await remote_diagnostics.production_comparison()
                     elif media_probe:
                         result = remote_media_probe.probe()
                     else:
