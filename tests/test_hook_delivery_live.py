@@ -309,10 +309,14 @@ def test_fresh_codex_mcp_nudge_and_ack(live_ats, tmp_path):
                          "description": "fresh Codex message delivery probe"})
         assert "Session ID:" in start, start
         recipient = _pointer(state, "fffffff0-0000-0000-0000-000000000006")
-        message_id = _send(client, sender, sender_token, recipient, "Codex MCP target")
+        review_tail = "Full review conclusion must remain visible."
+        message_id = _send(client, sender, sender_token, recipient,
+                           "Codex MCP target\n" + "Review context. " * 40 + review_tail)
         nudge = mcp.tool("team_status")
         assert message_id in nudge and "Codex MCP target" in nudge
-        assert message_id in mcp.tool("message_inbox")
+        assert review_tail not in nudge
+        inbox = mcp.tool("message_inbox")
+        assert message_id in inbox and review_tail in inbox
         assert "acknowledged" in mcp.tool("acknowledge_message", {"message_id": message_id})
         status = client.get(f"/api/messages/{message_id}", params={
             "sender_session_id": sender}, headers={"X-ATS-Approval-Token": sender_token})
