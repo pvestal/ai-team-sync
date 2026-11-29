@@ -50,6 +50,10 @@ class Up(httpx.AsyncBaseTransport):
             expected_token = "claude-sender-capability" if body["session_id"] == CLAUDE_SENDER else "test-sender-capability"
             assert request.headers["X-ATS-External-Message-Capability"] == expected_token
             return httpx.Response(200, json=[])
+        if request.url.path == "/api/external-review/acknowledge":
+            assert request.headers["X-ATS-External-Message-Capability"] == "test-sender-capability"
+            assert json.loads(request.content) == {"session_id": SENDER, "message_id": TARGET}
+            return httpx.Response(200, json={"id": TARGET, "acknowledged_at": "2026-11-29T00:00:00Z"})
         if request.url.path == "/api/external-review/messages":
             assert request.headers["X-ATS-External-Message-Capability"] == "test-sender-capability"
             body = json.loads(request.content)
@@ -218,7 +222,7 @@ async def test_full_flow_then_mcp_call_as_the_oauth_client(env, basic):
         assert t["token_type"] == "Bearer" and t["scope"] == oa.SCOPE and t["refresh_token"]
         lst = await mcp(c, t["access_token"])
         names = {tool["name"] for tool in lst.json()["result"]["tools"]}
-        assert lst.status_code == 200 and len(names) == 25
+        assert lst.status_code == 200 and len(names) == 26
         assert "release_evidence" in names
         reviewed = await mcp(c, t["access_token"], "tools/call", {
             "name": "release_evidence", "arguments": {"review_id": TARGET},
@@ -228,6 +232,14 @@ async def test_full_flow_then_mcp_call_as_the_oauth_client(env, basic):
         assert "media_probe" in names
         await check_synthetic_image(c, t["access_token"])
         assert "engineering_messages" in names
+        assert "acknowledge_engineering_message" in names
+        ack_args = {"name": "acknowledge_engineering_message", "arguments": {"message_id": TARGET}}
+        ack = await mcp(c, t["access_token"], "tools/call", ack_args)
+        ack_result = ack.json()["result"]
+        assert not ack_result["isError"]
+        assert json.loads(ack_result["content"][0]["text"]) == {
+            "actor": f"oauth:{CID}", "message_id": TARGET, "acknowledged_at": "2026-11-29T00:00:00Z"}
+        assert (await mcp(c, BEARER, "tools/call", ack_args)).json()["result"]["isError"]
         assert "comfy_execution_metadata" in names
         assert "send_engineering_note" in names
         metadata = await mcp(c, t["access_token"], "tools/call", {
@@ -470,7 +482,7 @@ async def test_claude_client_full_flow(env):
                                                "resource": oa.resource()})
         assert r.status_code == 200
         lst = await mcp(c, r.json()["access_token"])
-        assert len(lst.json()["result"]["tools"]) == 25
+        assert len(lst.json()["result"]["tools"]) == 26
         released = await mcp(c, r.json()["access_token"], "tools/call", {
             "name": "release_evidence", "arguments": {"unit": "anime-studio.service", "limit": 2},
         })

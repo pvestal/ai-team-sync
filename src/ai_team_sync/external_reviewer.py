@@ -10,7 +10,8 @@ CAPABILITY_HEADER = "X-ATS-External-Message-Capability"
 TOKEN_PREFIX = "ats-external-note-"
 MESSAGE_PATH = "/api/external-review/messages"
 INBOX_PATH = "/api/external-review/inbox"
-CAPABILITY_PATHS = frozenset({MESSAGE_PATH, INBOX_PATH})
+ACK_PATH = "/api/external-review/acknowledge"
+CAPABILITY_PATHS = frozenset({MESSAGE_PATH, INBOX_PATH, ACK_PATH})
 
 
 def external_session(session) -> bool:

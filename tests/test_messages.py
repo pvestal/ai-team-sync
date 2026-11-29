@@ -93,6 +93,21 @@ async def test_external_engineering_note_is_attributed_and_replay_safe(client):
         "session_id": sender, "box": "conversation", "limit": 1,
     })
     assert len(truncated.json()) == 1
+    ack_path = external_reviewer.ACK_PATH
+    ack = {"session_id": sender, "message_id": posted.json()["id"]}
+    assert (await client.post(ack_path, headers=other_headers, json=ack)).status_code == 403
+    assert (await client.post(ack_path, headers=other_headers,
+                              json={**ack, "session_id": other_id})).status_code == 404
+    assert (await client.post(ack_path, headers=headers,
+                              json={**ack, "message_id": body["request_id"]})).status_code == 404
+    receipt = await client.post(ack_path, headers=headers, json=ack)
+    assert receipt.status_code == 200
+    assert receipt.json().keys() == {"id", "acknowledged_at"}
+    assert receipt.json()["id"] == ack["message_id"] and receipt.json()["acknowledged_at"]
+    assert (await client.post(ack_path, headers=headers, json=ack)).json() == receipt.json()
+    status = await client.get(f"/api/messages/{ack['message_id']}", params={"sender_session_id": recipient},
+                              headers={"X-ATS-Approval-Token": recipient_token})
+    assert status.json()["acknowledged_at"] == receipt.json()["acknowledged_at"]
 
 
 @pytest.mark.asyncio

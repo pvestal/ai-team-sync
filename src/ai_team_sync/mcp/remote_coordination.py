@@ -10,7 +10,7 @@ import uuid
 from mcp.types import TextContent, Tool, ToolAnnotations
 
 from ai_team_sync.external_reviewer import (
-    CAPABILITY_HEADER, INBOX_PATH, MESSAGE_PATH, REVIEWERS, TOKEN_PREFIX,
+    ACK_PATH, CAPABILITY_HEADER, INBOX_PATH, MESSAGE_PATH, REVIEWERS, TOKEN_PREFIX,
 )
 from .remote_tower import _tool, scrub
 
@@ -40,6 +40,14 @@ INBOX_TOOL = _tool(
         "pending_only": {"type": "boolean"},
         "limit": {"type": "integer", "minimum": 1, "maximum": 20},
     },
+)
+ACK_TOOL = Tool(
+    name="acknowledge_engineering_message",
+    description="Acknowledge one message in your authenticated ATS inbox.",
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False,
+                                idempotentHint=True, openWorldHint=False),
+    inputSchema={"type": "object", "additionalProperties": False, "required": ["message_id"],
+                 "properties": {"message_id": {"type": "string", "format": "uuid", "maxLength": 36}}},
 )
 
 
@@ -106,8 +114,7 @@ _REPO_URL = re.compile(
 
 def _external_body(body: str) -> str:
     text = scrub(body)
-    text = _NOTE_URL.sub(lambda match: match[0] if _REPO_URL.fullmatch(match[0]) else "<link>", text)
-    return text[:1500]
+    return _NOTE_URL.sub(lambda match: match[0] if _REPO_URL.fullmatch(match[0]) else "<link>", text)
 
 
 async def read_inbox(client, base: str, actor: str, args: dict) -> list[TextContent]:
@@ -117,6 +124,22 @@ async def read_inbox(client, base: str, actor: str, args: dict) -> list[TextCont
     response.raise_for_status()
     rows = [{key: row.get(key) for key in _INBOX_FIELDS} for row in response.json()]
     for row in rows:
-        row["body"] = _external_body(row["body"])
+        text = _external_body(row["body"])
+        row["body"] = text[:1500]
+        row["body_truncated"] = len(text) > 1500
     return [TextContent(type="text", text=json.dumps({"actor": actor, "session_id": session,
                                                      "messages": rows}))]
+
+
+async def acknowledge_note(client, base: str, actor: str, args: dict) -> list[TextContent]:
+    message_id = str(uuid.UUID(args["message_id"]))
+    session, token = await _bound_sender(client, base, actor)
+    response = await client.post(f"{base}{ACK_PATH}", headers={CAPABILITY_HEADER: token},
+                                 json={"message_id": message_id, "session_id": session})
+    response.raise_for_status()
+    receipt = response.json()
+    if receipt.get("id") != message_id or not receipt.get("acknowledged_at"):
+        raise RuntimeError("ATS did not confirm this acknowledgment")
+    return [TextContent(type="text", text=json.dumps({
+        "actor": actor, "message_id": message_id, "acknowledged_at": receipt["acknowledged_at"],
+    }))]

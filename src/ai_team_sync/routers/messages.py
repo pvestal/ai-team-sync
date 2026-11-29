@@ -60,6 +60,12 @@ class ExternalInbox(BaseModel):
     limit: StrictInt = Field(default=10, ge=1, le=20)
 
 
+class ExternalAck(BaseModel):
+    model_config = {"extra": "forbid"}
+    session_id: UUID
+    message_id: UUID
+
+
 class MessageSurface(BaseModel):
     recipient_session_id: str
     channel: str = Field(min_length=1, max_length=80)
@@ -379,13 +385,26 @@ async def surface_message(message_id: str, body: MessageSurface, request: Reques
 async def acknowledge_message(message_id: str, body: MessageAck, request: Request,
                               db: AsyncSession = Depends(get_db)):
     await _actor(body.recipient_session_id, request, db)
+    return await _acknowledge_inbox(db, message_id, body.recipient_session_id)
+
+
+@router.post("/external-review/acknowledge")
+async def acknowledge_external_note(body: ExternalAck, request: Request, db: AsyncSession = Depends(get_db)):
+    reviewer = await _actor(str(body.session_id), request, db, external=True)
+    if not external_reviewer.reviewer_identity(reviewer.agent, reviewer.developer):
+        raise HTTPException(403, "External reviewer identity required")
+    row = await _acknowledge_inbox(db, str(body.message_id), reviewer.id)
+    return {"id": row.id, "acknowledged_at": row.acknowledged_at}
+
+
+async def _acknowledge_inbox(db: AsyncSession, message_id: str, recipient_session_id: str) -> AgentMessage:
     row = await db.get(AgentMessage, message_id)
-    if row is None or row.recipient_session_id != body.recipient_session_id:
+    if row is None or row.recipient_session_id != recipient_session_id:
         raise HTTPException(404, "Message not found in this session inbox")
     if row.acknowledged_at is None:
         acked = await db.execute(update(AgentMessage).where(
             AgentMessage.id == message_id,
-            AgentMessage.recipient_session_id == body.recipient_session_id,
+            AgentMessage.recipient_session_id == recipient_session_id,
             AgentMessage.acknowledged_at.is_(None),
         ).values(acknowledged_at=datetime.now(timezone.utc))
           .execution_options(synchronize_session=False))

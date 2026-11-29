@@ -308,7 +308,8 @@ TOOL_ARG_KEYS = {t.name: frozenset(t.inputSchema.get("properties", {})) for t in
 TOOL_SCHEMAS = {t.name: t.inputSchema for t in READONLY_TOOLS}
 TOOL_ARG_KEYS[remote_comfy.TOOL.name] = frozenset({"backend"})
 TOOL_SCHEMAS[remote_comfy.TOOL.name] = remote_comfy.TOOL.inputSchema
-for _tool in (remote_coordination.TOOL, remote_coordination.INBOX_TOOL, remote_diagnostics.TOOL,
+for _tool in (remote_coordination.TOOL, remote_coordination.INBOX_TOOL, remote_coordination.ACK_TOOL,
+              remote_diagnostics.TOOL,
               remote_diagnostics.RELEASE_TOOL, remote_media_probe.TOOL):
     TOOL_ARG_KEYS[_tool.name] = frozenset(_tool.inputSchema["properties"])
     TOOL_SCHEMAS[_tool.name] = _tool.inputSchema
@@ -470,7 +471,8 @@ def build_server() -> Server:
 
     @server.list_tools()
     async def list_tools() -> list[Tool]:
-        extra = ([remote_coordination.TOOL, remote_coordination.INBOX_TOOL, remote_comfy.TOOL,
+        extra = ([remote_coordination.TOOL, remote_coordination.INBOX_TOOL, remote_coordination.ACK_TOOL,
+                  remote_comfy.TOOL,
                   remote_diagnostics.TOOL, remote_diagnostics.RELEASE_TOOL, remote_media_probe.TOOL]
                  if _caller(server) in external_reviewer.REVIEWERS else [])
         return [*READONLY_TOOLS, *extra]
@@ -487,10 +489,11 @@ def build_server() -> Server:
         comfy = reviewer and name == remote_comfy.TOOL.name
         note = reviewer and name == remote_coordination.TOOL.name
         inbox = reviewer and name == remote_coordination.INBOX_TOOL.name
+        ack = reviewer and name == remote_coordination.ACK_TOOL.name
         logs = reviewer and name == remote_diagnostics.TOOL.name
         release = reviewer and name == remote_diagnostics.RELEASE_TOOL.name
         media_probe = reviewer and name == remote_media_probe.TOOL.name
-        listed = name in READONLY_TOOL_NAMES or comfy or note or inbox or logs or release or media_probe
+        listed = name in READONLY_TOOL_NAMES or comfy or note or inbox or ack or logs or release or media_probe
         a = arguments if isinstance(arguments, dict) else {}
         started = time.monotonic()
         entry: dict[str, Any] = {"client": client}
@@ -500,7 +503,7 @@ def build_server() -> Server:
             # (review r2: unlisted names were refused before the limiter).
             if not RATE_LIMITER.allow(client, "call") or (
                     name in tower.DB_TOOLS and not RATE_LIMITER.allow(client, "db")) or (
-                    note and not WRITE_RATE_LIMITER.allow(client, "write")):
+                    (note or ack) and not WRITE_RATE_LIMITER.allow(client, "write")):
                 entry.update(tool=name if listed else "<unlisted>",
                              outcome="rate_limited")
                 audit, suppressed = RATE_LIMITER.should_record_refusal(client)
@@ -517,7 +520,7 @@ def build_server() -> Server:
                 a, tower.AUDIT_ENUMS.get(name), TOOL_ARG_KEYS[name]))
             try:
                 jsonschema.validate(instance=a, schema=TOOL_SCHEMAS[name],
-                                    format_checker=jsonschema.FormatChecker() if note or inbox or release else None)
+                                    format_checker=jsonschema.FormatChecker() if note or inbox or ack or release else None)
             except jsonschema.ValidationError:
                 entry["outcome"] = "bad_argument"
                 # The validator's message can quote client text; say only what failed.
@@ -528,14 +531,18 @@ def build_server() -> Server:
                              kind=a["kind"])
             async with _client() as c:
                 try:
-                    if note or inbox:
-                        path = external_reviewer.MESSAGE_PATH if note else external_reviewer.INBOX_PATH
+                    if note or inbox or ack:
+                        path = {remote_coordination.TOOL.name: external_reviewer.MESSAGE_PATH,
+                                remote_coordination.INBOX_TOOL.name: external_reviewer.INBOX_PATH,
+                                remote_coordination.ACK_TOOL.name: external_reviewer.ACK_PATH}[name]
                         marker = _EXTERNAL_MESSAGE_PATH.set(path)
                         try:
                             if note:
                                 result = await remote_coordination.send_note(c, ATS_URL, client, a, entry["request_id"])
-                            else:
+                            elif inbox:
                                 result = await remote_coordination.read_inbox(c, ATS_URL, client, a)
+                            else:
+                                result = await remote_coordination.acknowledge_note(c, ATS_URL, client, a)
                         finally:
                             _EXTERNAL_MESSAGE_PATH.reset(marker)
                     elif comfy:
