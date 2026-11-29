@@ -1,10 +1,12 @@
 # Remote ATS MCP (#3760, #3787)
 
 The authenticated `oauth:tower-chatgpt` and `oauth:tower-claude` clients
-receive the same 23 tools. The additional tools are
-`send_engineering_note`, `engineering_messages`, `comfy_execution_metadata`,
-and `service_log_summary`. Legacy bearer clients keep the 19-tool read
-catalog. The public MCP URL and OAuth discovery endpoints stay the same.
+receive the same 27 tools. The eight reviewer tools are
+`send_engineering_note`, `engineering_messages`, `acknowledge_engineering_message`,
+`comfy_execution_metadata`, `service_log_summary`, `release_evidence`,
+`production_capability_comparison`, and `media_probe`. Legacy bearer clients
+keep the 19-tool read catalog. The public MCP URL and OAuth discovery
+endpoints stay the same.
 
 The note tool accepts a recipient session, a caller-provided UUID request ID,
 plain text, and either `coordination` or `review_finding`. The recipient sees
@@ -15,10 +17,19 @@ with that ID is refused. The audit records actor, target, request ID, and outcom
 Each OAuth reviewer has a dedicated, unscoped ATS identity. The identities
 are `chatgpt-connector` and `claude-ai-connector` and their private sender
 files are `chatgpt-ats-sender.json` and `claude-ai-ats-sender.json` in
-`$ATS_STATE_DIR`. Each capability is accepted only for addressed sending
-and reading the holder's own mailbox. Inbox calls can return incoming notes,
-sent delivery status, or a bounded conversation with one ATS session. Removing
-one credential file disables only that reviewer's messaging.
+`$ATS_STATE_DIR`. Each capability allows addressed sending, reading its
+holder's mailbox, and acknowledging a message addressed to its holder. Inbox
+calls can return incoming notes, sent delivery status, or a bounded conversation
+with one ATS session. An acknowledgment returns the timestamp recorded for
+that message, including on a retry. Removing one credential file disables only
+that reviewer's messaging.
+
+`production_capability_comparison` reads the fixed shared comparison file.
+It returns the source SHA-256 and the scrubbed text between the two connector
+markers. The marked section is visible to both authenticated reviewers and
+must contain only production metadata approved for their review. Keep paths,
+credentials, image links and embedded images outside the marked section.
+`media_probe` returns a synthetic image for testing the client transport.
 
 The ComfyUI tool reads queue counts, up to five history entries, and
 `WanImageToVideo` availability on a chosen pinned backend. It returns graph
@@ -30,8 +41,9 @@ Lets a remote MCP client (claude.ai chat, including voice mode) READ ATS
 context: `task_brief`, `get_decision_history`, `team_status`,
 `get_session_details`, `list_all_locks`, `ats_version`; and, since #3787,
 Echo task / question / outbox records, Anime Studio production ledgers, GPU
-claims, governed executions and service state (see "Tower context tools"). It
-has no write tools and cannot act as any session.
+claims, governed executions and service state (see "Tower context tools").
+The two reviewer write tools send and acknowledge ATS messages under the
+reviewer's own identity.
 
 Not on this surface (operator ruling 2026-11-21): `preflight`, and semantic
 memory recall inside `task_brief`. Both run Echo memory search, which refreshes
@@ -62,7 +74,8 @@ authorization server (`src/ai_team_sync/mcp/remote_oauth.py`), on only when
   refresh tokens 30 d, rotated on use. `/oauth/revoke`: RFC 7009.
 - Tokens are opaque; only their SHA-256 is stored
   (`$ATS_STATE_DIR/oauth-tokens.json`, 0600). On `/mcp` an OAuth token is just
-  another client (`oauth:<client_id>`): same 19 read tools, rate limits, audit.
+  another client (`oauth:<client_id>`) for rate limits and audit. The exact
+  reviewer identities listed above also receive the eight reviewer tools.
 - Revoke everything for a client: remove it from the clients file or change its
   secret (`secret_sha256`), then restart the unit.
 - Public paths (Tailscale Funnel): `/mcp`, `/.well-known`, `/oauth`. None of the
