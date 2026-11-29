@@ -1786,7 +1786,7 @@ async def _call_tool_impl(name: str, arguments: dict[str, Any]) -> list[TextCont
                             json={"objective": description,
                                   "repo_root": arguments.get("repo_root", ""),
                                   "scope": scope, "limit": 6,
-                                  "task_id": ticket_id, "overlaps": True},
+                                  "task_id": ticket_id, "overlaps": True, "recall": False},
                             timeout=25,
                         )
                     except Exception as exc:  # noqa: BLE001

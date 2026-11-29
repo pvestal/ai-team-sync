@@ -101,7 +101,12 @@ def test_rerank_orders_by_similarity_to_the_objective(monkeypatch):
 @pytest.mark.asyncio
 async def test_brief_on_claim_carries_live_ats_state_and_cites_it(client, monkeypatch):
     import ai_team_sync.briefs as briefs
-    monkeypatch.setattr(briefs, "recall_memories", lambda *a, **kw: [])
+
+    def semantic_lookup(*args, **kwargs):
+        raise AssertionError("recall=False must also skip embedding-based reranking")
+
+    monkeypatch.setattr(briefs, "rerank_by_similarity", semantic_lookup)
+    monkeypatch.setattr(briefs, "recall_memories", semantic_lookup)
 
     holder = await client.post("/api/sessions", json={
         "developer": "patrick", "agent": "codex", "scope": ["src/render/**"],

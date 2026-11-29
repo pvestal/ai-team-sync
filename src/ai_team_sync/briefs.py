@@ -785,11 +785,12 @@ async def build_brief(db: AsyncSession, *, objective: str, repo_root: str = "",
     # One batched rerank across every section. Repo-filtering is not relevance:
     # without this the top decisions were whatever happened most recently in the
     # repo, which is how a brief becomes noise the worker learns to skip.
-    ranked = await asyncio.to_thread(
-        rerank_by_similarity, objective, decisions + prior_work + memories)
-    order = {id(i): n for n, i in enumerate(ranked)}
-    for bucket in (decisions, prior_work, memories):
-        bucket.sort(key=lambda i: order.get(id(i), 10_000))
+    if recall and not ambiguous:
+        ranked = await asyncio.to_thread(
+            rerank_by_similarity, objective, decisions + prior_work + memories)
+        order = {id(i): n for n, i in enumerate(ranked)}
+        for bucket in (decisions, prior_work, memories):
+            bucket.sort(key=lambda i: order.get(id(i), 10_000))
 
     recommended, why = preflight_hint(decisions, memories)
 
@@ -977,8 +978,10 @@ async def _existing_work(db: AsyncSession, *, objective: str, repo_root: str,
     ruling_by_ticket.update({int(c["id"]): c.get("operator_rulings") or []
                              for c in named if not c.get("error")})
     wanted = [t for b in branches for t in b["tickets"] if t not in ruling_by_ticket]
-    for tid in list(dict.fromkeys(wanted))[:_BRANCH_TICKET_RULINGS_CAP]:
-        env, error = await asyncio.to_thread(fetch_tower_task_data, tid)
+    branch_ticket_ids = list(dict.fromkeys(wanted))[:_BRANCH_TICKET_RULINGS_CAP]
+    branch_envelopes = await asyncio.gather(
+        *(asyncio.to_thread(fetch_tower_task_data, tid) for tid in branch_ticket_ids))
+    for tid, (env, error) in zip(branch_ticket_ids, branch_envelopes):
         ruling_by_ticket[tid] = current_rulings(env) if env and not error else []
     for b in branches:
         b["ticket_rulings"] = {t: ruling_by_ticket[t] for t in b["tickets"]
