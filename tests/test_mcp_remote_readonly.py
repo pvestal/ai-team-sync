@@ -58,6 +58,7 @@ class Recorder(httpx.AsyncBaseTransport):
 
     def __init__(self):
         self.requests: list[httpx.Request] = []
+        self.sessions: list[dict] = []
 
     async def handle_async_request(self, request):
         self.requests.append(request)
@@ -70,6 +71,8 @@ class Recorder(httpx.AsyncBaseTransport):
                                              "recommended_next": "go"})
         if path == "/api/version":
             return httpx.Response(200, json={"component": "ats-rest", "commit": "x"})
+        if path == "/api/sessions":
+            return httpx.Response(200, json=self.sessions)
         if path.startswith("/api/sessions/"):
             return httpx.Response(200, json={"id": "s1", "agent": "a"})
         return httpx.Response(200, json=[])
@@ -237,6 +240,27 @@ async def test_brief_never_names_a_session(upstream):
         await _call(http, "tools/call", {"name": "task_brief",
                                          "arguments": {"objective": "x", "session_id": "evil"}})
         assert json.loads(upstream.requests[0].content)["session_id"] == ""
+
+
+async def test_live_discovery_distinguishes_ticket_owner_from_presence_and_delegation(upstream):
+    upstream.sessions = [
+        {"id": "old", "agent": "claude-ai-connector", "is_stale": True, "developer": "oauth:tower-claude"},
+        {"id": "presence", "agent": "codex", "lifecycle_key": "private-identifier"},
+        {"id": "child", "agent": "codex:delegate", "ticket_id": 2490, "ticket_role": "reviewer",
+         "is_delegated": True},
+        {"id": "owner", "agent": "claude-code", "ticket_id": 2490, "ticket_role": "owner",
+         "lifecycle_key": "another-private-identifier", "idle_seconds": 60},
+    ]
+    async with serve() as http:
+        response = await _call(http, "tools/call", {"name": "team_status", "arguments": {}})
+    text = response.json()["result"]["content"][0]["text"]
+    assert "3 recent/active, 1 stale" in text
+    assert "session owner ticket #2490 (idle 1m, owner, interactive)" in text
+    assert "session child ticket #2490 (idle ?, reviewer, delegated)" in text
+    assert "session presence (idle ?, presence only)" in text
+    assert "session old (idle ?, connector) STALE" in text
+    assert text.index("session owner") < text.index("session old")
+    assert "private-identifier" not in text
 
 
 async def test_session_id_cannot_traverse_paths(upstream):

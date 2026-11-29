@@ -365,13 +365,23 @@ async def _team_status(c: httpx.AsyncClient, a: dict[str, Any]) -> list[TextCont
     rows = r.json()
     if not rows:
         return _text("No active sessions.")
-    out = [f"{len(rows)} active session(s):", ""]
-    for s in rows:
+    stale_count = sum(bool(s.get("is_stale")) for s in rows)
+    out = [f"{len(rows) - stale_count} recent/active, {stale_count} stale session registration(s):", ""]
+    for s in sorted(rows, key=lambda row: bool(row.get("is_stale"))):
         idle = s.get("idle_seconds")
         idle_txt = f"{int(idle // 60)}m" if isinstance(idle, (int, float)) else "?"
         stale = " STALE" if s.get("is_stale") else ""
         ticket = f" ticket #{s['ticket_id']}" if s.get("ticket_id") is not None else ""
-        out.append(f"- {s.get('agent')} session {s.get('id')}{ticket} (idle {idle_txt}){stale}")
+        labels = [f"idle {idle_txt}"]
+        if s.get("ticket_role"):
+            labels.append(str(s["ticket_role"]))
+        if s.get("is_delegated"):
+            labels.append("delegated")
+        elif s.get("developer") in external_reviewer.REVIEWERS:
+            labels.append("connector")
+        elif s.get("lifecycle_key"):
+            labels.append("interactive" if s.get("ticket_id") or s.get("scope") else "presence only")
+        out.append(f"- {s.get('agent')} session {s.get('id')}{ticket} ({', '.join(labels)}){stale}")
         out.append(f"  {s.get('description')}")
         if s.get("scope"):
             out.append(f"  scope: {', '.join(s['scope'])}")
@@ -388,7 +398,8 @@ async def _session_details(c: httpx.AsyncClient, a: dict[str, Any]) -> list[Text
         return _text(f"No session {sid}.")
     r.raise_for_status()
     d = r.json()
-    keys = ("id", "agent", "developer", "status", "ticket_id", "branch", "repo_root",
+    keys = ("id", "agent", "developer", "status", "ticket_id", "ticket_role", "is_delegated", "is_stale",
+            "idle_seconds", "branch", "repo_root",
             "description", "scope", "lock_count", "decision_count", "started_at",
             "summary")
     return _text("\n".join(f"{k}: {d.get(k)}" for k in keys if d.get(k) not in (None, "", [])))

@@ -346,6 +346,7 @@ def _session_to_response(s: Session, uncommitted_cache: dict[str, list[str]] | N
         repo_root=getattr(s, "repo_root", "") or "",
         ticket_id=getattr(s, "ticket_id", None),
         ticket_role=getattr(s, "ticket_role", None),
+        is_delegated=bool(getattr(s, "delegation_id", None)),
         started_at=s.started_at,
         completed_at=s.completed_at,
         last_heartbeat=s.last_heartbeat,

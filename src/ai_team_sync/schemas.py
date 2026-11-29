@@ -105,6 +105,7 @@ class SessionResponse(BaseModel):
     repo_root: str = ""  # '' = unanchored (legacy session)
     ticket_id: int | None = None
     ticket_role: str | None = None  # owner | contributor | reviewer (#3585)
+    is_delegated: bool = False
     # The work-admission verdict for this claim, when one was evaluated (#3591).
     admission: dict | None = None
     # Set at creation when this session joined a ticket another session owns.
