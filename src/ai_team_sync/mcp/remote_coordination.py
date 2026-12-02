@@ -79,14 +79,17 @@ async def _bound_sender(client, base: str, actor: str) -> tuple[str, str]:
 # The two 409 details ATS's external-note route raises (routers/messages.py).
 RECIPIENT_NOT_ACTIVE = "Recipient session is not active"
 REQUEST_ID_REUSED = "Request ID already used for different content"
-_RECIPIENT_FIELDS = ("status", "agent", "ticket_id", "ticket_role", "ticket_owner_session_id",
-                     "is_stale", "last_heartbeat", "completed_at")
+# Only fields get_session_details already shows the same client (review r1, I2): the
+# refusal must not widen what a remote reviewer can read about a session.
+_RECIPIENT_FIELDS = ("status", "agent", "ticket_id", "ticket_role", "is_stale", "idle_seconds")
 
 # #3841: what each delivery_state proves, and what none of them proves.
+# Each label states what ATS has STORED, not what a reader has seen (review r1, C2):
+# reading a note through this connector returns its body without writing a record.
 DELIVERY_STATES = {
-    "submitted": "recorded in ATS; not yet shown to the recipient session",
-    "surfaced": "shown to the recipient session at least once (surface_count times)",
-    "acknowledged": "the recipient session confirmed receipt",
+    "submitted": "recorded in ATS; ATS holds no surfacing record for it yet",
+    "surfaced": "ATS recorded it surfaced into the recipient session (surface_count times)",
+    "acknowledged": "ATS recorded the recipient's acknowledgement (acknowledged_at)",
     "not_implied": "none of these means the recipient accepted the work or did it",
 }
 
@@ -109,12 +112,20 @@ def _detail(response) -> str:
 
 
 async def _recipient_state(client, base: str, target: str) -> dict:
-    """What ATS records about an addressed session that cannot receive a note."""
-    response = await client.get(f"{base}/api/sessions/{target}")
-    if response.status_code == 404:
-        return {"recipient_status": "no_such_session"}
-    response.raise_for_status()
-    row = response.json()
+    """What ATS records about an addressed session that cannot receive a note.
+
+    ATS has already refused the note; this lookup only adds context, so its own
+    failure must never turn that definite refusal into a generic upstream error
+    (review r1, C1).
+    """
+    try:
+        response = await client.get(f"{base}/api/sessions/{target}")
+        if response.status_code == 404:
+            return {"recipient_status": "no_such_session"}
+        response.raise_for_status()
+        row = response.json()
+    except Exception:  # noqa: BLE001 -- context lookup only; the refusal stands
+        return {"recipient_status": "lookup_failed"}
     state = {key: row.get(key) for key in _RECIPIENT_FIELDS if row.get(key) is not None}
     state["recipient_status"] = state.pop("status", "unknown")
     return state
