@@ -789,32 +789,83 @@ def _out(title: str, rows: Any, paths: bool = True) -> list[TextContent]:
     return [TextContent(type="text", text=f"{title}: {n} row(s)\n{_json(rows, paths)}")]
 
 
-# Embedded binary media never leaves Tower through the story bible (#3798 review c53f542d item 5): a
-# data: URL, or a long base64 run whose bytes start with an image/video signature, is withheld. Echo's
-# bible carries media only as paths and approval rows; this guards stored free-form JSON fields.
-_DATA_URL = re.compile(r"data:[a-z]+/[a-z0-9.+-]+;base64,", re.I)
-_B64_RUN = re.compile(r"[A-Za-z0-9+/]{120,}={0,2}")
-_MEDIA_MAGIC = (b"\x89PNG", b"\xff\xd8\xff", b"GIF8", b"RIFF", b"\x00\x00\x00", b"BM", b"II*\x00", b"MM\x00*")
+# Embedded binary media never leaves Tower through the story bible (#3798 reviews c53f542d item 5 and
+# 096ab4d7 item 5). Echo's bible carries media only as paths and approval rows; this guards stored
+# free-form JSON (e.g. characters.appearance_data). Detection is structural, after the scrubber has
+# decoded escapes: a data: URL of any media type (parameters allowed), or a base64 / base64url token
+# (MIME line wraps allowed, any of the 4 alignments) whose decoded head carries an image, video or
+# audio signature, or a long digit-bearing token that decodes to binary. Hex digests and slugs stay.
+_DATA_URL = re.compile(r"data:\s*[a-z]+/[a-z0-9.+-]+(?:\s*;\s*[a-z0-9.+_-]+(?:=[^;,]*)?)*\s*;\s*base64\s*,", re.I)
+_B64_TOKEN = re.compile(r"[A-Za-z0-9+/_-]{8,}={0,2}(?:\r?\n[A-Za-z0-9+/_-]+={0,2})*")
+_HEX_ONLY = re.compile(r"[0-9a-fA-F]+")
+_MEDIA_HEADS = (b"\x89PNG", b"\xff\xd8\xff", b"GIF87a", b"GIF89a", b"BM", b"II*\x00", b"MM\x00*",
+                b"\x1aE\xdf\xa3", b"OggS", b"fLaC", b"ID3", b"FLV", b"\x00\x00\x01\x00", b"8BPS")
+_RIFF_KINDS = (b"WEBP", b"AVI ", b"WAVE")
 MEDIA_WITHHELD = "<embedded media withheld>"
+_LONG_BINARY_CHARS = 256
 
 
-def _is_media_b64(run: str) -> bool:
+def _b64_decode(token: str) -> bytes | None:
     import base64
+    import binascii
+    t = token.replace("\r", "").replace("\n", "").rstrip("=")
+    t = t.replace("-", "+").replace("_", "/")
     try:
-        head = base64.b64decode(run[:24] + "=" * (-len(run[:24]) % 4))
-    except ValueError:
+        return base64.b64decode(t + "=" * (-len(t) % 4), validate=True)
+    except (binascii.Error, ValueError):
+        return None
+
+
+def _media_head(head: bytes) -> bool:
+    if head.startswith(_MEDIA_HEADS):
+        return True
+    if head[:4] == b"RIFF" and head[8:12] in _RIFF_KINDS:
+        return True
+    return head[4:8] == b"ftyp"                     # MP4 / MOV / HEIC / AVIF / 3GP
+
+
+def _binary(data: bytes) -> bool:
+    if not data:
         return False
-    return head.startswith(_MEDIA_MAGIC)
+    try:
+        data.decode("utf-8")
+        return False
+    except UnicodeDecodeError:
+        return sum(32 <= b < 127 or b in (9, 10, 13) for b in data) / len(data) < 0.85
+
+
+def _token_is_media(token: str) -> bool:
+    core = token.replace("\r", "").replace("\n", "")
+    if _HEX_ONLY.fullmatch(core.rstrip("=")):
+        return False                                 # digests (revision, sha256) and hex ids
+    for shift in range(4):                           # a token glued to a short prefix
+        data = _b64_decode(core[shift:])
+        if data and len(data) >= 6 and _media_head(data[:16]):
+            return True
+    if len(core) >= _LONG_BINARY_CHARS and sum(ch.isdigit() for ch in core) >= 3:
+        data = _b64_decode(core)
+        return bool(data) and _binary(data[:512])
+    return False
+
+
+def _string_is_media(text: str) -> bool:
+    return bool(_DATA_URL.search(text)) or any(_token_is_media(m.group(0)) for m in _B64_TOKEN.finditer(text))
 
 
 def _withhold_media(value: Any, counter: list) -> Any:
     if isinstance(value, str):
-        if _DATA_URL.search(value) or any(_is_media_b64(m.group(0)) for m in _B64_RUN.finditer(value)):
+        if _string_is_media(value):
             counter[0] += 1
             return MEDIA_WITHHELD
         return value
     if isinstance(value, dict):
-        return {k: _withhold_media(v, counter) for k, v in value.items()}
+        out = {}
+        for k, v in value.items():
+            if isinstance(k, str) and _string_is_media(k):
+                counter[0] += 1
+                k = f"{MEDIA_WITHHELD} #{counter[0]}"
+            out[k] = _withhold_media(v, counter)
+        return out
     if isinstance(value, list):
         return [_withhold_media(v, counter) for v in value]
     return value
@@ -828,26 +879,46 @@ def _changed_leaves(before: Any, after: Any) -> int:
     return 0 if before == after else 1
 
 
-def _story_bible_reply(payload: Any) -> Any:
-    """Echo's reply made safe for external callers, with any change declared (review item 7): the
-    revision Echo computed covers Echo's own reply, so a redacted reply says what was withheld and
-    carries the sha256 of exactly what is returned."""
+REDACTION_KEY = "connector_redaction"
+UPSTREAM_REDACTION_KEY = "connector_redaction_from_upstream"
+RETURNED_SHA256_RULE = ("sha256 of the UTF-8 bytes of json.dumps(<this reply without connector_redaction>, "
+                        "sort_keys=True, separators=(',', ':'), ensure_ascii=False)")
+
+
+def returned_sha256(reply: dict) -> str:
     import hashlib
+    body = {k: v for k, v in reply.items() if k != REDACTION_KEY}
+    text = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _story_bible_reply(payload: Any) -> Any:
+    """Echo's reply made safe for external callers, with any change declared (#3798 review item 7).
+    Only the connector writes connector_redaction: an upstream key of that name is moved to
+    connector_redaction_from_upstream (itself a declared change). Media is withheld before and
+    after the scrubber, so neither a wrapped token nor an escaped delimiter can hide it."""
     media = [0]
-    cleaned = scrub(_withhold_media(payload, media))
+    source = payload
+    if isinstance(payload, dict) and REDACTION_KEY in payload:
+        source = {(UPSTREAM_REDACTION_KEY if k == REDACTION_KEY else k): v for k, v in payload.items()}
+    # Media is checked before the scrubber (its path redaction can cut a wrapped token's signature
+    # line, leaving the rest of the bytes) and after it (it decodes escapes such as \u002c).
+    cleaned = _withhold_media(scrub(_withhold_media(source, media)), media)
     changed = _changed_leaves(payload, cleaned)
     if not changed or not isinstance(cleaned, dict):
         return cleaned
-    body = json.dumps(cleaned, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    cleaned["connector_redaction"] = {
+    declaration = {
         "applied": True, "changed_values": changed, "media_withheld": media[0],
-        "what": "credentials, personal ids, absolute filesystem paths and embedded binary media are "
-                "withheld for external callers",
-        "revision_scope": "'revision' is Echo's content revision of its own reply, before this redaction; "
-                          "the redacted values differ from Echo's reply",
-        "returned_sha256": hashlib.sha256(body.encode("utf-8")).hexdigest(),
-        "returned_sha256_of": "this reply without connector_redaction, keys sorted, compact JSON",
+        "what": "credentials, personal ids, absolute filesystem paths and embedded binary media are withheld "
+                "for external callers; an upstream connector_redaction key is renamed "
+                "connector_redaction_from_upstream",
+        "returned_sha256": returned_sha256(cleaned), "returned_sha256_rule": RETURNED_SHA256_RULE,
     }
+    if "revision" in cleaned:
+        declaration["revision_scope"] = ("'revision' is Echo's sha256 of the whole project bible as Echo built it "
+                                         "(before section selection and before this redaction); values "
+                                         "withheld here differ from Echo's own reply")
+    cleaned[REDACTION_KEY] = declaration
     return cleaned
 
 

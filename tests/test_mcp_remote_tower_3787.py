@@ -432,8 +432,7 @@ async def test_story_bible_applies_connector_redaction(env):
     red = reply.pop("connector_redaction")
     assert red["applied"] is True and red["changed_values"] == 2 and red["media_withheld"] == 0
     assert reply["revision"] == "a" * 64 and "before this redaction" in red["revision_scope"]
-    body = json.dumps(reply, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    assert red["returned_sha256"] == hashlib.sha256(body.encode("utf-8")).hexdigest()
+    assert _verify_digest({**reply, "connector_redaction": red})
 
 
 async def test_an_unredacted_story_bible_is_passed_through_unchanged(env):
@@ -452,8 +451,76 @@ async def test_story_bible_withholds_embedded_media(env):
     reply = json.loads(text(res))
     value = reply["characters"][0]["fields"]["appearance_data"]["value"]
     assert value == {"thumb": tower.MEDIA_WITHHELD, "inline": tower.MEDIA_WITHHELD, "eyes": "green"}
-    assert reply["connector_redaction"]["media_withheld"] == 2
+    assert reply["connector_redaction"]["media_withheld"] == 2 and _verify_digest(reply)
     assert png not in text(res)
+
+
+PNG_1PX = bytes.fromhex("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d4944415478da"
+                        "63f8cfc0f01f0005000201a35c0d4e0000000049454e44ae426082")
+GIF_1PX = bytes.fromhex("47494638396101000100800000ffffff00000021f90401000000002c00000000010001000002024401003b")
+WEBM_HEAD = bytes.fromhex("1a45dfa39f4286810142f7810142f2810442f381084282847765626d") + bytes(120)
+JPEG_HEAD = bytes.fromhex("ffd8ffe000104a46494600010100000100010000ffdb004300") + bytes(300)
+
+
+@pytest.mark.parametrize("name,value", [
+    ("bare_png", base64.b64encode(PNG_1PX).decode()),
+    ("tiny_gif", base64.b64encode(GIF_1PX).decode()),
+    ("mime_wrapped", "\n".join(base64.b64encode(JPEG_HEAD).decode()[i:i + 76]
+                               for i in range(0, len(base64.b64encode(JPEG_HEAD)), 76))),
+    ("base64url", base64.urlsafe_b64encode(JPEG_HEAD).decode().rstrip("=")),
+    ("webm", base64.b64encode(WEBM_HEAD).decode()),
+    ("data_url_params", "data:image/png;charset=binary;base64," + base64.b64encode(PNG_1PX).decode()),
+    ("data_url_escaped_comma", "data:image/png;base64\\u002c" + base64.b64encode(PNG_1PX).decode()),
+    ("glued_prefix", "x" + base64.b64encode(PNG_1PX).decode()),
+    ("in_prose", "thumb: " + base64.b64encode(PNG_1PX).decode() + " (old)"),
+])
+def test_story_bible_media_detector_withholds_encoded_media(name, value):
+    reply = tower._story_bible_reply({"revision": "a" * 64, "characters": [{"fields": {"appearance_data": {
+        "value": {"thumb": value, "eyes": "green"}}}}]})
+    got = reply["characters"][0]["fields"]["appearance_data"]["value"]
+    assert got["thumb"] == tower.MEDIA_WITHHELD, name
+    assert got["eyes"] == "green" and reply["connector_redaction"]["media_withheld"] == 1
+
+
+def test_story_bible_media_as_a_json_key_is_withheld():
+    key = base64.b64encode(JPEG_HEAD).decode()
+    reply = tower._story_bible_reply({"revision": "a" * 64, "map": {key: "front view"}})
+    assert list(reply["map"]) == [f"{tower.MEDIA_WITHHELD} #1"] and reply["map"][f"{tower.MEDIA_WITHHELD} #1"] == "front view"
+
+
+@pytest.mark.parametrize("value", [
+    "0c1fd36d04ae5d569410b32b81f06f4e7fd2816af42e574dcb2d6e67db616ff9",      # a revision / sha256
+    "f70c7169d3e5510c22a533550763c30b51c0f166",                              # a git sha
+    "conversation_medium_profile_female_male_v1_d038ccd92bb7",               # a bundle slug
+    "unified cinematic anime, detailed environments, expressive character performances",
+    "Rosa is a 28-year-old Mexican woman of Zapotec and Spanish heritage, with rural Oaxacan roots.",
+])
+def test_story_bible_media_detector_keeps_digests_slugs_and_prose(value):
+    payload = {"revision": "b" * 64, "x": value}
+    assert tower._story_bible_reply(payload) == payload
+
+
+def _verify_digest(reply):
+    body = {k: v for k, v in reply.items() if k != "connector_redaction"}
+    text_ = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return reply["connector_redaction"]["returned_sha256"] == hashlib.sha256(text_.encode("utf-8")).hexdigest()
+
+
+def test_an_upstream_connector_redaction_key_never_poses_as_the_connector():
+    clean = {"revision": "c" * 64, "connector_redaction": {"applied": False}}
+    reply = tower._story_bible_reply(clean)
+    assert reply["connector_redaction_from_upstream"] == {"applied": False}
+    assert reply["connector_redaction"]["applied"] is True and _verify_digest(reply)
+    dirty = {"revision": "c" * 64, "connector_redaction": {"x": 1}, "p": "/private/x.md", "uni": "café"}
+    reply = tower._story_bible_reply(dirty)
+    assert reply["p"] == "<path>" and reply["uni"] == "café" and _verify_digest(reply)
+    assert "revision_scope" in reply["connector_redaction"]
+
+
+def test_a_redacted_project_list_carries_no_revision_scope():
+    reply = tower._story_bible_reply({"projects": [{"id": 1, "path": "/opt/tower-evidence/x.md"}]})
+    assert reply["connector_redaction"]["applied"] is True and "revision_scope" not in reply["connector_redaction"]
+    assert _verify_digest(reply)
 
 
 @pytest.mark.parametrize("status", [206, 203])
