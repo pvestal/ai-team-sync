@@ -13,14 +13,16 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_team_sync import peer_identity, verdicts
 from ai_team_sync.database import get_db
 from ai_team_sync.delegation import MODES, READ_ONLY, VERIFY, prohibitions_for
 from ai_team_sync.launch_spec import RoutingFailure, validate_resolution
-from ai_team_sync.models import Delegation, Session
+from ai_team_sync.admission import ADMISSION_RECORD_KIND
+from ai_team_sync.message_lifecycle import release_unread_ticket_messages
+from ai_team_sync.models import CommitRecord, Decision, Delegation, FileActivity, ScopeLock, Session
 from ai_team_sync.workers import registry
 
 router = APIRouter(prefix="/delegations", tags=["delegations"])
@@ -500,6 +502,50 @@ async def close_delegation(delegation_id: str, body: DelegationClose, request: R
     d.state = body.state
     d.verdict = body.verdict
     d.closed_at = datetime.now(timezone.utc)
+    released = await _finish_unrun_child(db, d, body.state)
     await db.commit()
     await db.refresh(d)
-    return _as_dict(d)
+    out = _as_dict(d)
+    out["child_completed"] = released is not None
+    out["child_released_locks"] = released or []
+    return out
+
+
+async def _finish_unrun_child(db: AsyncSession, d: Delegation, state: str) -> list[str] | None:
+    """Complete a child that NEVER RAN when its parent closes or rejects the
+    delegation (#3843). Returns the released lock patterns, or None when nothing
+    was done.
+
+    Such a child (still active, never heartbeated, no commit, no file activity,
+    no decision) holds only the locks its creation took: an `ats delegate
+    --dry-run` record, or a launcher that died before spawning. Nobody may hold
+    its capability, so without this its lane stays blocked until the 4 h
+    inactivity reaper (2026-12-02: e613e455 held 8 Studio paths and blocked an
+    operator-authorized #2490 launch). A child that did run is never touched
+    here: its supervisor finalizes it with its own capability. The caller has
+    already been proven to be the delegation's parent, on its account.
+    """
+    if not d.child_session_id:
+        return None
+    child = await db.get(Session, d.child_session_id)
+    if child is None or child.status != "active" or child.last_heartbeat is not None:
+        return None
+    # Work the child itself did. The server's own work-admission record, written
+    # when the child row is created, is not the child's work.
+    for model, extra in ((CommitRecord, None), (FileActivity, None),
+                         (Decision, Decision.record_kind != ADMISSION_RECORD_KIND)):
+        query = select(func.count()).select_from(model).where(model.session_id == child.id)
+        did = await db.scalar(query.where(extra) if extra is not None else query)
+        if did:
+            return None
+    locks = (await db.execute(select(ScopeLock).where(
+        ScopeLock.session_id == child.id))).scalars().all()
+    patterns = sorted(lock.pattern for lock in locks)
+    for lock in locks:
+        await db.delete(lock)
+    child.status = "completed"
+    child.completed_at = datetime.now(timezone.utc)
+    child.summary = (f"completed with delegation {d.id} ({state}) by its parent: "
+                     "the child never ran")
+    await release_unread_ticket_messages(db, child.id)
+    return patterns

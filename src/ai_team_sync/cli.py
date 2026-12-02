@@ -877,7 +877,28 @@ def delegate(parent_task, parent_session, worker, mode, scope, repo, objective,
         review_tests_text=(review.packet_text() if review else ""))
 
     if dry_run:
+        # #3843: nothing will ever run as this child, so it must not stay live
+        # holding its scope locks with a capability nobody keeps. Finalize it with
+        # that capability before returning; say so if that fails.
+        finalized = None
+        try:
+            with httpx.Client(timeout=30) as c:
+                finalized = c.patch(
+                    f"{server}/api/sessions/{child_id}",
+                    json={"status": "completed",
+                          "summary": "dry run: packet printed, nothing launched"},
+                    headers={"X-ATS-Approval-Token": child_approval_token})
+        except httpx.HTTPError as exc:
+            click.echo(f"WARNING: dry-run child {child_id} was NOT completed "
+                       f"({type(exc).__name__}); close the delegation to release it.",
+                       err=True)
+        if finalized is not None and finalized.status_code >= 400:
+            click.echo(f"WARNING: dry-run child {child_id} was NOT completed "
+                       f"(HTTP {finalized.status_code}); close the delegation to "
+                       "release it.", err=True)
         click.echo(json.dumps({"delegation": d, "child_session": child_id,
+                               "child_completed": bool(finalized is not None
+                                                       and finalized.status_code < 400),
                                "packet": packet}, indent=2))
         return
 
