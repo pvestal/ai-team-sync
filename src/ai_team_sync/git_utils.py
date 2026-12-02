@@ -120,6 +120,26 @@ def uncommitted_for_scope(repo_root: str | None, scope: list[str],
     return sorted(matched)[:UNCOMMITTED_CAP]
 
 
+def repo_branch(repo_root: str) -> str:
+    """The current branch of exactly `repo_root`; '' when it cannot be read (#3841).
+
+    Inherited GIT_* variables are dropped: GIT_DIR / GIT_WORK_TREE / GIT_COMMON_DIR
+    and friends make git ignore cwd and answer for another repository (Codex
+    b20a177c C2: an inherited GIT_DIR reported the main checkout's branch).
+    """
+    if not repo_root:
+        return ""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=repo_root, env=env, capture_output=True, text=True, check=True, timeout=5,
+        )
+        return result.stdout.strip()
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
+        return ""
+
+
 def get_current_branch(repo_path: Path | None = None) -> str:
     """Get current git branch name."""
     if repo_path is None:

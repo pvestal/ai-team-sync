@@ -92,14 +92,77 @@ async def test_sessions_without_a_parent_stay_top_level(client):
     assert (await client.get(f"/api/sessions/{sid}")).json()["parent_session_id"] is None
 
 
-async def test_a_delegated_child_takes_its_delegations_parent():
+async def test_a_delegation_record_alone_does_not_link_a_parent():
+    """Review r1 S1: creating a delegation proves the OS account, not the parent
+    session, so a delegated child is linked only with the parent's capability."""
     delegation = SimpleNamespace(parent_session_id="p" * 8)
     body = SimpleNamespace(parent_session_id=None)
-    assert await sessions_router._resolve_parent(None, None, body, delegation) == "p" * 8
+    assert await sessions_router._resolve_parent(None, None, body, delegation) is None
     body = SimpleNamespace(parent_session_id="q" * 8)
     with pytest.raises(HTTPException) as refused:
         await sessions_router._resolve_parent(None, None, body, delegation)
     assert refused.value.status_code == 422
+
+
+async def test_an_external_reviewer_capability_is_never_parent_proof(client):
+    """Review r1 S3: a messaging-only external capability is refused in the parent
+    header by the global guard, and an external session cannot be a parent."""
+    ext = await client.post("/api/sessions", json={
+        "agent": "chatgpt-connector", "developer": "oauth:tower-chatgpt"})
+    assert ext.status_code == 201, ext.text
+    before = await _count(client)
+    r = await _start(client, "claude-code:child", parent_session_id=ext.json()["id"],
+                     headers={"X-ATS-Parent-Approval-Token": ext.headers["X-ATS-Approval-Token"]})
+    assert r.status_code == 403, r.text
+    assert await _count(client) == before
+
+
+# ---- SessionStart placeholder claims (review r1 C1) --------------------------------------
+
+async def _placeholder(client, key, agent="claude-code:cccc3841"):
+    from ai_team_sync.session_marker import AUTOREG_DESCRIPTION
+    r = await client.post("/api/sessions", json={
+        "developer": "patrick", "agent": agent, "scope": [],
+        "description": AUTOREG_DESCRIPTION, "lifecycle_key": key})
+    assert r.status_code == 201, r.text
+    return r.json()["id"], {"X-ATS-Approval-Token": r.headers["X-ATS-Approval-Token"]}
+
+
+def _claim(key, pid, **extra):
+    return {"developer": "patrick", "agent": "claude-code:cccc3841", "scope": [],
+            "description": "real work", "lifecycle_key": key, "adopt_session_id": pid, **extra}
+
+
+async def test_a_placeholder_cannot_be_adopted_as_its_own_child(client):
+    pid, token = await _placeholder(client, "lifecycle-3841-self")
+    r = await client.post("/api/sessions", json=_claim("lifecycle-3841-self", pid,
+                                                       parent_session_id=pid),
+                          headers={**token, "X-ATS-Parent-Approval-Token":
+                                   token["X-ATS-Approval-Token"]})
+    assert r.status_code == 422, r.text
+    assert (await client.get(f"/api/sessions/{pid}")).json()["parent_session_id"] is None
+
+
+async def test_a_claim_retry_naming_another_parent_is_not_the_original_claim(client):
+    pid, token = await _placeholder(client, "lifecycle-3841-retry")
+    first = await client.post("/api/sessions", json=_claim("lifecycle-3841-retry", pid),
+                              headers=token)
+    assert first.status_code in (200, 201), first.text
+    exact = await client.post("/api/sessions", json=_claim("lifecycle-3841-retry", pid),
+                              headers=token)
+    assert exact.status_code == 200, "an exact retry still returns the original row"
+    other, other_token = await _open(client, "claude-code:other-parent")
+    changed = await client.post(
+        "/api/sessions", json=_claim("lifecycle-3841-retry", pid, parent_session_id=other),
+        headers={**token, "X-ATS-Parent-Approval-Token": other_token})
+    assert changed.status_code == 409, changed.text
+    assert changed.json()["detail"]["error"] == "lifecycle_already_claimed"
+    unknown = await client.post(
+        "/api/sessions", json=_claim("lifecycle-3841-retry", pid,
+                                     parent_session_id="6bf35b97-c984-49ad-80b1-60b8eaaff270"),
+        headers=token)
+    assert unknown.status_code == 409, unknown.text
+    assert (await client.get(f"/api/sessions/{pid}")).json()["parent_session_id"] is None
 
 
 # ---- latest recorded commit ------------------------------------------------------------
@@ -131,6 +194,40 @@ def _repo(path, branch):
 def test_branch_is_read_from_the_named_repo(tmp_path):
     _repo(tmp_path / "repo", "feat/lineage")
     assert get_git_branch(str(tmp_path / "repo")) == "feat/lineage"
+
+
+def test_an_inherited_git_dir_cannot_redirect_the_branch(tmp_path, monkeypatch):
+    """Review r1 C2: GIT_DIR in the environment made git answer for another repo."""
+    from ai_team_sync.git_utils import repo_branch
+    _repo(tmp_path / "main", "main")
+    _repo(tmp_path / "work", "feat/work")
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "main" / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(tmp_path / "main"))
+    assert repo_branch(str(tmp_path / "work")) == "feat/work"
+    assert get_git_branch(str(tmp_path / "work")) == "feat/work"
+
+
+def test_the_delegate_launcher_sends_the_childs_repo_branch():
+    """Review r1 C2: a delegated child started with no branch."""
+    import inspect
+    from ai_team_sync import cli
+    source = inspect.getsource(cli)
+    child_post = source[source.index('"agent": f"{worker}:delegate"'):]
+    child_post = child_post[:child_post.index("})")]
+    assert '"branch": _repo_branch(repo or "")' in child_post
+
+
+@pytest.mark.parametrize("url,trusted", [("http://localhost:8400", False),
+                                         ("http://127.0.0.1:8400", False),
+                                         ("http://[::1]:8400", False),
+                                         ("http://ats.example:8400", True)])
+async def test_a_loopback_ats_is_never_reached_through_an_env_proxy(monkeypatch, url, trusted):
+    """Review r1 S2: httpx forwards plain-HTTP headers (session capabilities) to a
+    proxy taken from the environment."""
+    from ai_team_sync.mcp import server as mcp_server
+    monkeypatch.setattr(mcp_server, "SERVER_URL", url)
+    async with mcp_server._ats_http(timeout=1.0) as c:
+        assert c.trust_env is trusted
 
 
 def test_unreadable_repo_gives_no_branch(tmp_path):

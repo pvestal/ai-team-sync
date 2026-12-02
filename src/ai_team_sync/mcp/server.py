@@ -65,21 +65,34 @@ def get_git_user() -> str:
 
 
 def get_git_branch(repo_root: str = "") -> str:
-    """Current git branch of `repo_root` (#3841), else of this process's cwd.
-
-    '' when it cannot be read (not a repo, missing directory, no git)."""
+    """Current git branch of `repo_root` (#3841), else of this process's cwd."""
+    if repo_root:
+        from ai_team_sync.git_utils import repo_branch
+        return repo_branch(repo_root)
     try:
         result = subprocess.run(
             ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-            cwd=repo_root or None,
             capture_output=True,
             text=True,
             check=True,
-            timeout=5,
         )
         return result.stdout.strip()
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
+    except (subprocess.CalledProcessError, FileNotFoundError):
         return ""
+
+
+def _ats_http(**kwargs) -> httpx.AsyncClient:
+    """An HTTP client for ATS. A loopback ATS is never reached through an
+    environment proxy: every request carries session capabilities in headers,
+    and httpx forwards plain-HTTP headers to the proxy (Codex b20a177c S2)."""
+    import ipaddress
+    from urllib.parse import urlparse
+    host = (urlparse(SERVER_URL).hostname or "").strip("[]")
+    try:
+        loopback = host == "localhost" or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        loopback = False
+    return httpx.AsyncClient(trust_env=not loopback, **kwargs)
 
 
 # Repo anchoring (ats-lockcheck-repo-anchoring-p01) is OPT-IN via the explicit
@@ -1549,7 +1562,7 @@ async def _call_tool_with_nudges(
     try:
         session_id, source = resolve_identity()
         if session_id and source != "global":
-            async with httpx.AsyncClient(timeout=2.0) as client:
+            async with _ats_http(timeout=2.0) as client:
                 nudge = await _incoming_override_nudge(client, name, session_id)
                 message_nudge = (None if name == "message_inbox" else
                                  await _incoming_message_nudge(client, session_id))
@@ -1648,7 +1661,7 @@ async def _call_tool_impl(name: str, arguments: dict[str, Any]) -> list[TextCont
                     "hold the capability.")
         return None
 
-    async with httpx.AsyncClient(timeout=10.0) as client:
+    async with _ats_http(timeout=10.0) as client:
         # Liveness on ANY tool use (ats-sessionstart-orphan-adoption-p01): a
         # session that only ever talks through tools previously never
         # heartbeated, so live sessions looked orphaned on the board.

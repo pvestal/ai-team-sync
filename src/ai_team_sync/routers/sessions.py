@@ -1407,6 +1407,10 @@ async def create_session(body: SessionCreate, request: Request, response: Respon
                         and lifecycle_candidate.description == body.description
                         and (lifecycle_candidate.repo_root or "") == (repo_root or "")
                         and lifecycle_candidate.ticket_id == ticket_id
+                        # #3841 (Codex b20a177c C1): a retry naming a different
+                        # parent is a different claim, never the original row.
+                        and (lifecycle_candidate.parent_session_id or None)
+                        == ((body.parent_session_id or "").strip() or None)
                     )
                     if not same_claim:
                         raise HTTPException(409, detail={
@@ -1456,7 +1460,8 @@ async def create_session(body: SessionCreate, request: Request, response: Respon
         except ticket_roles.RoleRefused as exc:
             raise HTTPException(exc.status, detail=exc.detail) from exc
 
-        parent_id = await _resolve_parent(db, request, body, delegation)
+        parent_id = await _resolve_parent(db, request, body, delegation,
+                                          self_id=adopted.id if adopted is not None else None)
 
         import secrets
         approval_token = (request.headers.get("X-ATS-Approval-Token", "")
@@ -1649,24 +1654,28 @@ def _last_commit(s: Session):
 
 
 async def _resolve_parent(db: AsyncSession, request: Request, body: SessionCreate,
-                          delegation) -> str | None:
+                          delegation, self_id: str | None = None) -> str | None:
     """Who the new session works under (#3841), proven -- never just claimed.
 
-    A delegated child's parent is its delegation's parent. Otherwise a named
-    parent must be an open session AND the caller must present that session's
-    capability (X-ATS-Parent-Approval-Token), so no caller can attach itself
-    under somebody else's session. The link grants nothing either way.
+    Recorded ONLY when the caller presents the parent's own capability in
+    X-ATS-Parent-Approval-Token and the parent is an open, non-external session.
+    A delegated child is not linked from its delegation record alone: creating
+    a delegation proves the OS account, not the parent session (Codex b20a177c
+    S1); that lineage stays in the delegation record. The link grants nothing.
     """
     named = (body.parent_session_id or "").strip() or None
-    if delegation is not None:
-        if named and named != delegation.parent_session_id:
-            raise HTTPException(422, "parent_session_id must match the delegation's parent")
-        return delegation.parent_session_id
     if named is None:
         return None
+    if delegation is not None and named != delegation.parent_session_id:
+        raise HTTPException(422, "parent_session_id must match the delegation's parent")
+    if self_id is not None and named == self_id:
+        raise HTTPException(422, "A session cannot be its own parent")
     parent = await db.get(Session, named)
     if parent is None or parent.status not in ("active", "paused"):
         raise HTTPException(409, "Parent session is not open")
+    if external_reviewer.reviewer_identity(parent.agent, parent.developer):
+        # A messaging-only external reviewer capability proves nothing else (S3).
+        raise HTTPException(403, "An external reviewer session cannot be a parent")
     token = request.headers.get("X-ATS-Parent-Approval-Token", "")
     expected = parent.approval_token_hash or ""
     if not token or not expected or not hmac.compare_digest(

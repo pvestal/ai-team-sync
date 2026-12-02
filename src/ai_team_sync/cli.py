@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ai_team_sync.git_utils import repo_branch as _repo_branch
 import json
 import os
 import subprocess
@@ -819,6 +820,8 @@ def delegate(parent_task, parent_session, worker, mode, scope, repo, objective,
             "scope": list(scope) if mode == "IMPLEMENT" else [],
             "description": f"delegated {mode} for task {parent_task or '-'}: {objective}",
             "repo_root": repo, "delegation_id": d["id"],
+            # #3841: the branch the child works on, read from its own repo.
+            "branch": _repo_branch(repo or ""),
         })
         if child.status_code >= 400:
             click.echo(f"child session refused: {child.text}", err=True)

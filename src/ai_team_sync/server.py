@@ -37,8 +37,11 @@ async def lifespan(app: FastAPI):
 
 def bound_external_capability(request: Request) -> None:
     approval = request.headers.get("X-ATS-Approval-Token", "")
+    # #3841 (Codex b20a177c S3): the parent-link proof is a session capability too.
+    parent = request.headers.get("X-ATS-Parent-Approval-Token", "")
     external = request.headers.get(external_reviewer.CAPABILITY_HEADER)
-    if approval.startswith(external_reviewer.TOKEN_PREFIX) or (
+    if approval.startswith(external_reviewer.TOKEN_PREFIX) or parent.startswith(
+            external_reviewer.TOKEN_PREFIX) or (
             external is not None and
             (request.method != "POST" or request.url.path not in external_reviewer.CAPABILITY_PATHS)):
         raise HTTPException(403, "External reviewer capability only authorizes scoped engineering messaging")
