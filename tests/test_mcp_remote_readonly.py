@@ -45,6 +45,7 @@ TOWER_READ_TOOLS = frozenset({
     "notification_outbox", "production_assignments", "dispatch_holds",
     "judge_queue", "accepted_media", "gpu_claims", "governed_executions",
     "video_submissions", "service_state",
+    "list_story_projects", "story_bible",
 })
 READ_TOOLS_REVIEWED = ATS_READ_TOOLS | TOWER_READ_TOOLS
 # Reads with side effects downstream: Echo memory search refreshes its Redis
@@ -343,9 +344,11 @@ PINNED_UPSTREAM = {
     ("GET", "ats", "/api/restarts"),
     ("GET", "ats", r"/api/delegations/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}"),
     ("GET", "ats", "/api/version"),
-    # #3787: Echo's SELECT-only task envelope and /health; nothing else of Echo.
+    # Echo's read-only task, health and story-bible routes.
     ("GET", "echo", "/api/tower-tasks/[1-9][0-9]{0,9}"),
     ("GET", "echo", "/health"),
+    ("GET", "echo", "/api/story-bible/projects"),
+    ("GET", "echo", r"/api/story-bible/[1-9][0-9]{0,9}"),
 }
 
 
@@ -388,11 +391,14 @@ async def test_brief_recall_is_forced_off(upstream):
 
 
 def test_only_ats_and_echo_are_upstreams_never_anime_studio():
-    """#3787 widened this from ATS-only to ATS + two Echo GETs. Anime Studio is
-    never an upstream: in single_user mode every request to it is the operator."""
+    """Anime Studio stays out of the allowlist because single_user gives requests operator authority."""
     assert {base for _, base, _ in rr.UPSTREAM_ALLOWLIST} == {"ats", "echo"}
     assert {(m, p.pattern) for m, base, p in rr.UPSTREAM_ALLOWLIST if base == "echo"} == {
-        ("GET", "/api/tower-tasks/[1-9][0-9]{0,9}"), ("GET", "/health")}
+        ("GET", "/api/tower-tasks/[1-9][0-9]{0,9}"),
+        ("GET", "/health"),
+        ("GET", "/api/story-bible/projects"),
+        ("GET", r"/api/story-bible/[1-9][0-9]{0,9}"),
+    }
     assert "8401" not in rr.ECHO_URL and "8401" not in rr.ATS_URL
 
 

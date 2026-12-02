@@ -117,6 +117,10 @@ UPSTREAM_ALLOWLIST: tuple[tuple[str, str, re.Pattern[str]], ...] = (
     # #3787: Echo's SELECT-only task envelope (tower_task_api.py) and /health.
     ("GET", "echo", re.compile(r"/api/tower-tasks/[1-9][0-9]{0,9}")),
     ("GET", "echo", re.compile(r"/health")),
+    # #3798: Echo's read-only project story bible (src/api/story_bible_api.py); the same
+    # builder Echo's own story_bible tool uses, so both return the same revision.
+    ("GET", "echo", re.compile(r"/api/story-bible/projects")),
+    ("GET", "echo", re.compile(r"/api/story-bible/[1-9][0-9]{0,9}")),
 )
 _EXTERNAL_MESSAGE_PATH: ContextVar[str | None] = ContextVar("external_message_path", default=None)
 

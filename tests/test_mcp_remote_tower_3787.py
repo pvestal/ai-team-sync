@@ -21,6 +21,7 @@ import httpx
 import pytest
 
 from ai_team_sync.mcp import remote_controls as rc
+from ai_team_sync.mcp import remote_oauth as oa
 from ai_team_sync.mcp import remote_readonly as rr
 from ai_team_sync.mcp import remote_tower as tower
 
@@ -34,9 +35,24 @@ SHOT = "11111111-2222-3333-4444-555555555555"
 class Upstream(httpx.AsyncBaseTransport):
     def __init__(self):
         self.requests: list[httpx.Request] = []
+        self.story_bible = {
+            "revision": "a" * 64,
+            "source_timestamps": {"project": "2026-12-02T20:00:00+00:00"},
+            "rulings": [{"id": "r-1", "authority": "operator_ruling_current",
+                         "provenance": "anime_production.projects.24"}],
+        }
+        self.story_projects = {"projects": [{"id": 24, "name": "Test project",
+                                             "provenance": "anime_production.projects.24"}]}
+        self.echo_unreachable = False
 
     async def handle_async_request(self, request):
         self.requests.append(request)
+        if request.url.path.startswith("/api/story-bible/"):
+            if self.echo_unreachable:
+                raise httpx.ConnectError("connection refused", request=request)
+            if request.url.path == "/api/story-bible/projects":
+                return httpx.Response(200, json=self.story_projects)
+            return httpx.Response(200, json=self.story_bible)
         if request.url.path.startswith("/api/tower-tasks/"):
             return httpx.Response(200, json={
                 "id": 3760, "title": "t", "description": "see src/x.py and /opt/anime-studio/a.py",
@@ -102,8 +118,8 @@ def env(monkeypatch, tmp_path):
 
 
 @contextlib.asynccontextmanager
-async def serve(clients=TOKEN):
-    app = rr.build_app(clients)
+async def serve(clients=TOKEN, oauth=None):
+    app = rr.build_app(clients, oauth=oauth)
     async with app.manager.run():
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
                                      base_url="http://127.0.0.1:8402") as c:
@@ -134,7 +150,8 @@ async def test_every_tool_is_annotated_read_only(env):
         r = await http.post("/mcp", headers=_hdr(), content=json.dumps(
             {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
     tools = r.json()["result"]["tools"]
-    assert len(tools) == 19
+    assert len(tools) == 21
+    assert {"list_story_projects", "story_bible"} <= {t["name"] for t in tools}
     for t in tools:
         ann = t.get("annotations") or {}
         assert ann.get("readOnlyHint") is True, t["name"]
@@ -310,6 +327,105 @@ async def test_tower_task_sends_exactly_one_get_to_echo_and_scrubs_secrets(env):
     assert "src/x.py" in out and "anime-studio:a.py" in out and "/opt/anime-studio" not in out
 
 
+@pytest.mark.parametrize("name,args,path,params,payload_key", [
+    ("list_story_projects", {}, "/api/story-bible/projects", {}, "story_projects"),
+    ("story_bible", {"project_id": 24}, "/api/story-bible/24",
+     {"sections": "project,rulings,open_questions,conflicts"}, "story_bible"),
+    ("story_bible", {"project_id": 72, "sections": "rulings, relationships"},
+     "/api/story-bible/72", {"sections": "rulings,relationships"}, "story_bible"),
+])
+async def test_story_bible_proxies_echo_and_audits_the_oauth_client(
+        env, name, args, path, params, payload_key):
+    store = oa.TokenStore(None)
+    oauth = oa.OAuthServer({"reviewer": {"secret_sha256": "a" * 64}}, store)
+    token = store.issue("reviewer", "a" * 64, oa.SCOPE, oa.resource())["access_token"]
+    async with serve(oauth=oauth) as http:
+        res = await call(http, name, args, token=token)
+    assert res["isError"] is False
+    assert json.loads(text(res)) == getattr(env["up"], payload_key)
+    request, = env["up"].requests
+    assert (request.method, str(request.url.copy_with(query=None))) == (
+        "GET", f"http://127.0.0.1:8309{path}")
+    assert dict(request.url.params) == params
+    assert "authorization" not in request.headers
+    assert env["conns"] == []
+    entry, = map(json.loads, env["audit_path"].read_text().splitlines())
+    assert (entry["client"], entry["tool"], entry["outcome"]) == ("oauth:reviewer", name, "ok")
+
+
+@pytest.mark.parametrize("name,args", [
+    ("list_story_projects", {}),
+    ("story_bible", {"project_id": 24}),
+    ("tower_task", {"task_id": 3798}),
+])
+@pytest.mark.parametrize("unknown_principal", [False, True])
+async def test_story_bible_shares_tower_auth_refusals(env, name, args, unknown_principal):
+    store = oa.TokenStore(None)
+    oauth = oa.OAuthServer({"reviewer": {"secret_sha256": "a" * 64}}, store)
+    headers = _hdr()
+    headers.pop("Authorization")
+    if unknown_principal:
+        token = store.issue("unknown", "b" * 64, oa.SCOPE, oa.resource())["access_token"]
+        headers["Authorization"] = f"Bearer {token}"
+    async with serve(oauth=oauth) as http:
+        response = await http.post("/mcp", headers=headers, json={
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": name, "arguments": args},
+        })
+    assert response.status_code == 401
+    assert env["up"].requests == []
+    assert not env["audit_path"].exists()
+
+
+@pytest.mark.parametrize("sections", ["planning", "rulings,unknown", "rulings&sections=world", "", ","])
+async def test_story_bible_refuses_unknown_or_empty_sections_before_echo(env, sections):
+    async with serve() as http:
+        res = await call(http, "story_bible", {"project_id": 24, "sections": sections})
+    assert res["isError"] is True
+    assert "sections" in text(res)
+    assert "production_requirements" in text(res)
+    assert env["up"].requests == []
+    entry, = map(json.loads, env["audit_path"].read_text().splitlines())
+    assert entry["outcome"] == "bad_argument"
+
+
+@pytest.mark.parametrize("size", [rr.MAX_OUTPUT_CHARS + 1, rr.MAX_UPSTREAM_BYTES + 1])
+async def test_story_bible_oversize_is_an_error_with_section_guidance(env, size):
+    env["up"].story_bible["rulings"] = "marker" + "x" * size
+    async with serve() as http:
+        res = await call(http, "story_bible", {"project_id": 24, "sections": "rulings,world"})
+    assert res["isError"] is True
+    assert "fewer sections" in text(res)
+    assert "rulings,world" in text(res)
+    assert "marker" not in text(res)
+    assert "[truncated" not in text(res)
+
+
+@pytest.mark.parametrize("name,args", [
+    ("list_story_projects", {}),
+    ("story_bible", {"project_id": 24}),
+])
+async def test_story_bible_reports_echo_unreachable(env, name, args):
+    env["up"].echo_unreachable = True
+    async with serve() as http:
+        res = await call(http, name, args)
+    assert res["isError"] is True
+    assert "Echo Brain is unreachable" in text(res)
+    assert len(env["up"].requests) == 1
+
+
+async def test_story_bible_applies_connector_redaction(env):
+    env["up"].story_bible["project"] = {
+        "api_key": "secret-canary", "outline_path": "/private/story/outline.md",
+    }
+    async with serve() as http:
+        res = await call(http, "story_bible", {"project_id": 24})
+    assert res["isError"] is False
+    assert json.loads(text(res))["project"] == {
+        "api_key": "<redacted>", "outline_path": "<path>",
+    }
+
+
 @pytest.mark.parametrize("method,url", [
     ("GET", "http://127.0.0.1:8309/api/tower-tasks/0"),
     ("GET", "http://127.0.0.1:8309/api/tower-tasks/1/runs"),
@@ -321,6 +437,10 @@ async def test_tower_task_sends_exactly_one_get_to_echo_and_scrubs_secrets(env):
     ("GET", "http://127.0.0.1:8309/api/operator-questions/1"),
     ("POST", "http://127.0.0.1:8309/api/echo/memory/search"),
     ("POST", "http://127.0.0.1:8309/mcp"),
+    ("POST", "http://127.0.0.1:8309/api/story-bible/24"),
+    ("GET", "http://127.0.0.1:8309/api/story-bible/24/anything"),
+    ("GET", "http://127.0.0.1:8309/api/story-bible/0"),
+    ("GET", "http://127.0.0.1:8401/api/story-bible/projects"),
     ("GET", "http://127.0.0.1:8401/api/scenes/review-queue"),
     ("GET", "http://127.0.0.1:8401/api/system/gpu/arbiter"),
     ("GET", "http://127.0.0.1:8401/api/system/health"),

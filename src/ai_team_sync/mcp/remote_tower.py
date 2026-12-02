@@ -1,7 +1,7 @@
 """Read-only Tower context for the remote MCP (#3787 Phase 1).
 
-Echo task envelopes come from Echo's own SELECT-only route over loopback, through
-remote_readonly's guarded transport. Everything else Echo- or Anime-Studio-side
+Echo task envelopes and story bibles come from Echo's own read-only routes over
+loopback, through remote_readonly's guarded transport. Other database records
 comes from ``remote_read`` SQL views (deploy/sql/remote_read/) read by the
 dedicated ``tower_remote_ro`` role:
 
@@ -31,6 +31,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+import httpx
 from mcp.types import TextContent, Tool, ToolAnnotations
 
 DB_FILE = Path(os.environ.get(
@@ -674,6 +675,12 @@ GATES = frozenset({"none", "decision", "gpu", "aesthetic", "verdict", "upstream"
 LANES = frozenset({"video", "keyframe"})
 OUTBOX_STATUSES = frozenset({"delivered", "failed", "pending"})
 _SINCE = {"type": "string", "format": "date-time"}
+_STORY_BIBLE_SECTIONS = (
+    "project", "world", "characters", "relationships", "structure", "rulings",
+    "open_questions", "proposals", "style", "production_requirements",
+    "technical_readiness", "restrictions", "conflicts",
+)
+_DEFAULT_STORY_BIBLE_SECTIONS = "project,rulings,open_questions,conflicts"
 
 
 def _tool(name: str, description: str, props: dict, required: list[str] | None = None) -> Tool:
@@ -692,6 +699,18 @@ def _lim(hi: int, default: int = 30) -> dict:
 
 
 TOWER_TOOLS: list[Tool] = [
+    _tool("list_story_projects",
+          "List Anime Studio projects and their canon registry status as returned by Echo Brain.",
+          {}),
+    _tool("story_bible",
+          "Read selected sections of a project's authoritative story bible from Echo Brain, "
+          "with the whole-bible revision, source timestamps, authority and provenance. "
+          f"Comma-separated sections default to {_DEFAULT_STORY_BIBLE_SECTIONS}. "
+          f"Available sections: {', '.join(_STORY_BIBLE_SECTIONS)}. "
+          "If the response exceeds the size limit, request fewer sections.",
+          {"project_id": {"type": "integer", "minimum": 1, "maximum": 2**31 - 1},
+           "sections": {"type": "string", "default": _DEFAULT_STORY_BIBLE_SECTIONS}},
+          ["project_id"]),
     _tool("tower_task",
           "One Tower task's full envelope from Echo: description (its authority), "
           "status, gate, notes, relations/dependencies, blocked_by, verified_by, latest "
@@ -768,6 +787,51 @@ AUDIT_ENUMS: dict[str, dict[str, frozenset[str]]] = {
 def _out(title: str, rows: Any, paths: bool = True) -> list[TextContent]:
     n = len(rows) if isinstance(rows, list) else 1
     return [TextContent(type="text", text=f"{title}: {n} row(s)\n{_json(rows, paths)}")]
+
+
+async def _read_story_bible(c, url: str, sections: str | None = None) -> list[TextContent]:
+    # remote_readonly imports this module when building the tool catalog.
+    from ai_team_sync.mcp.remote_readonly import MAX_OUTPUT_CHARS, UpstreamTooLarge
+
+    try:
+        response = await c.get(url, params={"sections": sections} if sections else None)
+        response.raise_for_status()
+    except UpstreamTooLarge:
+        output = None
+    except httpx.RequestError:
+        raise NotConfigured("Echo Brain is unreachable for this story-bible request.") from None
+    except httpx.HTTPStatusError as exc:
+        raise NotConfigured(f"Echo Brain returned HTTP {exc.response.status_code} for this "
+                            "story-bible request.") from None
+    else:
+        output = json.dumps(scrub(response.json()), separators=(",", ":"))
+
+    if output is not None and len(output) <= MAX_OUTPUT_CHARS:
+        return [TextContent(type="text", text=output)]
+    if sections is None:
+        raise NotConfigured("The project list exceeds the response size limit. If you know the "
+                            "project ID, call story_bible with sections=project.")
+    first_section, comma, _ = sections.partition(",")
+    guidance = (f"Request fewer sections, for example sections={first_section}."
+                if comma else "Request a different section using the list in the tool description.")
+    raise BadArgument(f"The story bible exceeds the response size limit for sections={sections}. {guidance}")
+
+
+async def h_list_story_projects(c, a, echo_url: str):
+    return await _read_story_bible(c, f"{echo_url}/api/story-bible/projects")
+
+
+async def h_story_bible(c, a, echo_url: str):
+    project_id = _int(a, "project_id")
+    if project_id is None:
+        raise BadArgument("project_id is required")
+    sections = a.get("sections", _DEFAULT_STORY_BIBLE_SECTIONS)
+    if not isinstance(sections, str):
+        raise BadArgument("sections must be a comma-separated string")
+    selected = dict.fromkeys(part.strip() for part in sections.split(","))
+    if any(section not in _STORY_BIBLE_SECTIONS for section in selected):
+        raise BadArgument(f"Choose sections from {', '.join(_STORY_BIBLE_SECTIONS)}.")
+    return await _read_story_bible(c, f"{echo_url}/api/story-bible/{project_id}", ",".join(selected))
 
 
 async def h_tower_task(c, a, echo_url: str):
@@ -904,6 +968,8 @@ async def h_service_state(c, a, echo_url: str, ats_url: str):
 
 
 TOWER_HANDLERS = {
+    "list_story_projects": h_list_story_projects,
+    "story_bible": h_story_bible,
     "tower_task": h_tower_task,
     "tower_task_runs": h_tower_task_runs,
     "open_tasks": h_open_tasks,
@@ -919,4 +985,4 @@ TOWER_HANDLERS = {
     "service_state": h_service_state,
 }
 assert set(TOWER_HANDLERS) == TOWER_TOOL_NAMES
-DB_TOOLS = TOWER_TOOL_NAMES - {"tower_task", "service_state"}
+DB_TOOLS = TOWER_TOOL_NAMES - {"tower_task", "service_state", "list_story_projects", "story_bible"}
