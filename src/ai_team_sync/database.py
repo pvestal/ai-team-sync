@@ -45,6 +45,8 @@ _COLUMN_MIGRATIONS = [
     # an agent cannot make an ordinary decision look like an admission record.
     ("decisions", "record_kind", "VARCHAR(32) NOT NULL DEFAULT 'decision'"),
     ("sessions", "delegation_id", "TEXT"),
+    # #3841: who a session works under. Historical rows stay NULL ("not recorded").
+    ("sessions", "parent_session_id", "VARCHAR(36)"),
     ("scope_locks", "authority_bearing", "BOOLEAN DEFAULT 0"),
     # What the reaper took, so resurrection can give it back (#2760). Historical
     # rows backfill to '', which reads correctly as "nothing was journalled" —

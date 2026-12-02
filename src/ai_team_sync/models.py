@@ -90,6 +90,11 @@ class Session(Base):
     # creation. Delegation.child_session_id is a pointer on another row; a grant
     # must never depend on it alone, or moving it moves the narrowing.
     delegation_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    # The session this one works under (#3841): a delegated child's delegating
+    # parent, or a subagent's parent proven by that parent's capability at
+    # creation. Coordination metadata only -- it grants nothing in either
+    # direction. NULL = top-level, or a row that predates the column.
+    parent_session_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     # The locks the REAPER deleted, as JSON, so resurrection can re-take the lane
     # it was wrongly stripped of (#2760). Written at reap, CLAIMED atomically and
     # cleared at resurrection. It records what was HELD, never what `scope`

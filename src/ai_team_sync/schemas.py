@@ -66,6 +66,10 @@ class SessionCreate(BaseModel):
     # claiming, proving possession with that row's capability header.
     lifecycle_key: str | None = Field(default=None, min_length=8, max_length=64)
     adopt_session_id: str | None = None
+    # #3841: register as working under this open session. Accepted only with
+    # X-ATS-Parent-Approval-Token proving the caller holds that session's
+    # capability; a delegated child's parent comes from its delegation instead.
+    parent_session_id: str | None = Field(default=None, min_length=8, max_length=36)
 
 
 class HandoffCreate(BaseModel):
@@ -117,6 +121,12 @@ class SessionResponse(BaseModel):
     lock_count: int = 0
     decision_count: int = 0
     commit_count: int = 0
+    # #3841: lineage and latest recorded commit (commit_records, written by the
+    # post-commit hook). None = not recorded, never "no parent" / "no commit"
+    # for rows that predate the column or sessions without a commit hook.
+    parent_session_id: str | None = None
+    last_commit: str | None = None
+    last_commit_at: datetime | None = None
     # Diff visibility (ats-git-diff-merge-workflow-p01): the session's
     # uncommitted files that fall inside its scope (capped) — overlap between
     # sessions reads as diffs on the board, not just lock patterns.

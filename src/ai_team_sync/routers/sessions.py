@@ -322,6 +322,7 @@ def _validated_scope(patterns: list[str]) -> list[str]:
 def _session_to_response(s: Session, uncommitted_cache: dict[str, list[str]] | None = None,
                          restoration: "RestorationOutcome | None" = None) -> SessionResponse:
     idle_seconds, is_stale = _session_liveness(s)
+    last = _last_commit(s)
     return SessionResponse(
         restoration_outcome=restoration.outcome if restoration else OUTCOME_NOT_ATTEMPTED,
         restoration_reason=restoration.reason if restoration else "",
@@ -354,6 +355,9 @@ def _session_to_response(s: Session, uncommitted_cache: dict[str, list[str]] | N
         lock_count=len(s.locks) if s.locks else 0,
         decision_count=len(s.decisions) if s.decisions else 0,
         commit_count=len(s.commits) if s.commits else 0,
+        parent_session_id=getattr(s, "parent_session_id", None),
+        last_commit=last.commit_hash if last else None,
+        last_commit_at=last.created_at if last else None,
         idle_seconds=idle_seconds,
         is_stale=is_stale,
         auto_completed=bool(getattr(s, "auto_completed", False)),
@@ -1452,6 +1456,8 @@ async def create_session(body: SessionCreate, request: Request, response: Respon
         except ticket_roles.RoleRefused as exc:
             raise HTTPException(exc.status, detail=exc.detail) from exc
 
+        parent_id = await _resolve_parent(db, request, body, delegation)
+
         import secrets
         approval_token = (request.headers.get("X-ATS-Approval-Token", "")
                           if adopted is not None else secrets.token_urlsafe(32))
@@ -1474,6 +1480,7 @@ async def create_session(body: SessionCreate, request: Request, response: Respon
                 ticket_id=ticket_id,
                 ticket_role=ticket_role,
                 delegation_id=delegation.id if delegation is not None else None,
+                parent_session_id=parent_id,
             )
             db.add(session)
         else:
@@ -1489,6 +1496,7 @@ async def create_session(body: SessionCreate, request: Request, response: Respon
             session.ticket_id = ticket_id
             session.ticket_role = ticket_role
             session.delegation_id = delegation.id if delegation is not None else None
+            session.parent_session_id = parent_id
         # Ensure session.id is populated; the owner index can refuse here.
         await _write_or_ticket_owned(db, ticket_id, peer_uid, commit=False)
         # An owner claims the ticket's pooled mail atomically with its creation
@@ -1632,6 +1640,39 @@ def _refuse_foreign_change(request: Request, session: Session, body: SessionUpda
         raise HTTPException(403, detail={
             "error": "session_not_yours",
             "message": f"only the account bound to session {session.id} may change it"})
+
+
+def _last_commit(s: Session):
+    """The newest commit_records row for this session, or None (#3841)."""
+    commits = s.commits or []
+    return max(commits, key=lambda c: (c.created_at, c.id)) if commits else None
+
+
+async def _resolve_parent(db: AsyncSession, request: Request, body: SessionCreate,
+                          delegation) -> str | None:
+    """Who the new session works under (#3841), proven -- never just claimed.
+
+    A delegated child's parent is its delegation's parent. Otherwise a named
+    parent must be an open session AND the caller must present that session's
+    capability (X-ATS-Parent-Approval-Token), so no caller can attach itself
+    under somebody else's session. The link grants nothing either way.
+    """
+    named = (body.parent_session_id or "").strip() or None
+    if delegation is not None:
+        if named and named != delegation.parent_session_id:
+            raise HTTPException(422, "parent_session_id must match the delegation's parent")
+        return delegation.parent_session_id
+    if named is None:
+        return None
+    parent = await db.get(Session, named)
+    if parent is None or parent.status not in ("active", "paused"):
+        raise HTTPException(409, "Parent session is not open")
+    token = request.headers.get("X-ATS-Parent-Approval-Token", "")
+    expected = parent.approval_token_hash or ""
+    if not token or not expected or not hmac.compare_digest(
+            hashlib.sha256(token.encode()).hexdigest(), expected):
+        raise HTTPException(403, "The parent session's capability is required to register under it")
+    return parent.id
 
 
 def _require_session_capability(request: Request, session: Session) -> None:

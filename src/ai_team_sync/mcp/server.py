@@ -64,17 +64,21 @@ def get_git_user() -> str:
         return "unknown"
 
 
-def get_git_branch() -> str:
-    """Get current git branch."""
+def get_git_branch(repo_root: str = "") -> str:
+    """Current git branch of `repo_root` (#3841), else of this process's cwd.
+
+    '' when it cannot be read (not a repo, missing directory, no git)."""
     try:
         result = subprocess.run(
             ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=repo_root or None,
             capture_output=True,
             text=True,
             check=True,
+            timeout=5,
         )
         return result.stdout.strip()
-    except (subprocess.CalledProcessError, FileNotFoundError):
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
         return ""
 
 
@@ -1947,8 +1951,13 @@ async def _call_tool_impl(name: str, arguments: dict[str, Any]) -> list[TextCont
                         "agent": session_agent_label(),
                         "scope": scope,
                         "description": description,
-                        "branch": get_git_branch(),
+                        # #3841: the branch of the repo this session works in;
+                        # the MCP process's own cwd says nothing about it.
+                        "branch": get_git_branch(str(arguments.get("repo_root") or "")),
                         "repo_root": arguments.get("repo_root", ""),
+                        # #3841: the server records the link only with proof of
+                        # the parent's capability (header below).
+                        **({"parent_session_id": link_parent} if link_parent else {}),
                         "ticket_id": ticket_id,
                         "ticket_role": arguments.get("ticket_role") or None,
                         "auto_lock": True,
@@ -1963,9 +1972,13 @@ async def _call_tool_impl(name: str, arguments: dict[str, Any]) -> list[TextCont
                         **({"admission": arguments["admission"]}
                            if "admission" in arguments else {}),
                     },
-                    headers={"X-ATS-Approval-Token": placeholder_approval_token}
-                    if placeholder_approval_token and not as_subagent
-                    and placeholder_is_autoreg else {},
+                    headers={
+                        **({"X-ATS-Approval-Token": placeholder_approval_token}
+                           if placeholder_approval_token and not as_subagent
+                           and placeholder_is_autoreg else {}),
+                        **({"X-ATS-Parent-Approval-Token": _capability_for(link_parent)}
+                           if link_parent and _capability_for(link_parent) else {}),
+                    },
                 )
 
                 if response.status_code in (409, 422):
