@@ -17,6 +17,8 @@ import re
 import uuid
 from pathlib import Path
 
+import base64
+import hashlib
 import httpx
 import pytest
 
@@ -44,6 +46,7 @@ class Upstream(httpx.AsyncBaseTransport):
         self.story_projects = {"projects": [{"id": 24, "name": "Test project",
                                              "provenance": "anime_production.projects.24"}]}
         self.echo_unreachable = False
+        self.story_bible_status = 200
 
     async def handle_async_request(self, request):
         self.requests.append(request)
@@ -52,7 +55,7 @@ class Upstream(httpx.AsyncBaseTransport):
                 raise httpx.ConnectError("connection refused", request=request)
             if request.url.path == "/api/story-bible/projects":
                 return httpx.Response(200, json=self.story_projects)
-            return httpx.Response(200, json=self.story_bible)
+            return httpx.Response(self.story_bible_status, json=self.story_bible)
         if request.url.path.startswith("/api/tower-tasks/"):
             return httpx.Response(200, json={
                 "id": 3760, "title": "t", "description": "see src/x.py and /opt/anime-studio/a.py",
@@ -421,9 +424,45 @@ async def test_story_bible_applies_connector_redaction(env):
     async with serve() as http:
         res = await call(http, "story_bible", {"project_id": 24})
     assert res["isError"] is False
-    assert json.loads(text(res))["project"] == {
+    reply = json.loads(text(res))
+    assert reply["project"] == {
         "api_key": "<redacted>", "outline_path": "<path>",
     }
+    # review c53f542d item 7: a redacted reply declares it; the revision stays Echo's own
+    red = reply.pop("connector_redaction")
+    assert red["applied"] is True and red["changed_values"] == 2 and red["media_withheld"] == 0
+    assert reply["revision"] == "a" * 64 and "before this redaction" in red["revision_scope"]
+    body = json.dumps(reply, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    assert red["returned_sha256"] == hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+async def test_an_unredacted_story_bible_is_passed_through_unchanged(env):
+    async with serve() as http:
+        res = await call(http, "story_bible", {"project_id": 24})
+    assert json.loads(text(res)) == env["up"].story_bible
+
+
+async def test_story_bible_withholds_embedded_media(env):
+    png = base64.b64encode(b"\x89PNG\r\n\x1a\n" + bytes(200)).decode()
+    env["up"].story_bible["characters"] = [{"name": "Rosa", "fields": {
+        "appearance_data": {"value": {"thumb": png, "inline": "data:image/webp;base64,UklGRg==",
+                                      "eyes": "green"}}}}]
+    async with serve() as http:
+        res = await call(http, "story_bible", {"project_id": 24, "sections": "rulings"})
+    reply = json.loads(text(res))
+    value = reply["characters"][0]["fields"]["appearance_data"]["value"]
+    assert value == {"thumb": tower.MEDIA_WITHHELD, "inline": tower.MEDIA_WITHHELD, "eyes": "green"}
+    assert reply["connector_redaction"]["media_withheld"] == 2
+    assert png not in text(res)
+
+
+@pytest.mark.parametrize("status", [206, 203])
+async def test_story_bible_accepts_only_a_complete_200_reply(env, status):
+    env["up"].story_bible_status = status
+    async with serve() as http:
+        res = await call(http, "story_bible", {"project_id": 24})
+    assert res["isError"] is True and f"HTTP {status}" in text(res)
+    assert "revision" not in text(res)
 
 
 @pytest.mark.parametrize("method,url", [

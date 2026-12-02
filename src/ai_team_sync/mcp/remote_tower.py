@@ -789,6 +789,68 @@ def _out(title: str, rows: Any, paths: bool = True) -> list[TextContent]:
     return [TextContent(type="text", text=f"{title}: {n} row(s)\n{_json(rows, paths)}")]
 
 
+# Embedded binary media never leaves Tower through the story bible (#3798 review c53f542d item 5): a
+# data: URL, or a long base64 run whose bytes start with an image/video signature, is withheld. Echo's
+# bible carries media only as paths and approval rows; this guards stored free-form JSON fields.
+_DATA_URL = re.compile(r"data:[a-z]+/[a-z0-9.+-]+;base64,", re.I)
+_B64_RUN = re.compile(r"[A-Za-z0-9+/]{120,}={0,2}")
+_MEDIA_MAGIC = (b"\x89PNG", b"\xff\xd8\xff", b"GIF8", b"RIFF", b"\x00\x00\x00", b"BM", b"II*\x00", b"MM\x00*")
+MEDIA_WITHHELD = "<embedded media withheld>"
+
+
+def _is_media_b64(run: str) -> bool:
+    import base64
+    try:
+        head = base64.b64decode(run[:24] + "=" * (-len(run[:24]) % 4))
+    except ValueError:
+        return False
+    return head.startswith(_MEDIA_MAGIC)
+
+
+def _withhold_media(value: Any, counter: list) -> Any:
+    if isinstance(value, str):
+        if _DATA_URL.search(value) or any(_is_media_b64(m.group(0)) for m in _B64_RUN.finditer(value)):
+            counter[0] += 1
+            return MEDIA_WITHHELD
+        return value
+    if isinstance(value, dict):
+        return {k: _withhold_media(v, counter) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_withhold_media(v, counter) for v in value]
+    return value
+
+
+def _changed_leaves(before: Any, after: Any) -> int:
+    if isinstance(before, dict) and isinstance(after, dict):
+        return sum(_changed_leaves(before.get(k), after.get(k)) for k in set(before) | set(after))
+    if isinstance(before, list) and isinstance(after, list) and len(before) == len(after):
+        return sum(_changed_leaves(b, a) for b, a in zip(before, after))
+    return 0 if before == after else 1
+
+
+def _story_bible_reply(payload: Any) -> Any:
+    """Echo's reply made safe for external callers, with any change declared (review item 7): the
+    revision Echo computed covers Echo's own reply, so a redacted reply says what was withheld and
+    carries the sha256 of exactly what is returned."""
+    import hashlib
+    media = [0]
+    cleaned = scrub(_withhold_media(payload, media))
+    changed = _changed_leaves(payload, cleaned)
+    if not changed or not isinstance(cleaned, dict):
+        return cleaned
+    body = json.dumps(cleaned, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    cleaned["connector_redaction"] = {
+        "applied": True, "changed_values": changed, "media_withheld": media[0],
+        "what": "credentials, personal ids, absolute filesystem paths and embedded binary media are "
+                "withheld for external callers",
+        "revision_scope": "'revision' is Echo's content revision of its own reply, before this redaction; "
+                          "the redacted values differ from Echo's reply",
+        "returned_sha256": hashlib.sha256(body.encode("utf-8")).hexdigest(),
+        "returned_sha256_of": "this reply without connector_redaction, keys sorted, compact JSON",
+    }
+    return cleaned
+
+
 async def _read_story_bible(c, url: str, sections: str | None = None) -> list[TextContent]:
     # remote_readonly imports this module when building the tool catalog.
     from ai_team_sync.mcp.remote_readonly import MAX_OUTPUT_CHARS, UpstreamTooLarge
@@ -804,7 +866,11 @@ async def _read_story_bible(c, url: str, sections: str | None = None) -> list[Te
         raise NotConfigured(f"Echo Brain returned HTTP {exc.response.status_code} for this "
                             "story-bible request.") from None
     else:
-        output = json.dumps(scrub(response.json()), separators=(",", ":"))
+        if response.status_code != 200:
+            # Only a complete 200 reply is a bible (review item 4: a 206 fragment is not).
+            raise NotConfigured(f"Echo Brain returned HTTP {response.status_code} for this "
+                                "story-bible request.")
+        output = json.dumps(_story_bible_reply(response.json()), separators=(",", ":"))
 
     if output is not None and len(output) <= MAX_OUTPUT_CHARS:
         return [TextContent(type="text", text=output)]
