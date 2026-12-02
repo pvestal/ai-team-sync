@@ -12,7 +12,7 @@ from mcp.types import TextContent, Tool, ToolAnnotations
 from ai_team_sync.external_reviewer import (
     ACK_PATH, CAPABILITY_HEADER, INBOX_PATH, MESSAGE_PATH, REVIEWERS, TOKEN_PREFIX,
 )
-from .remote_tower import _tool, scrub
+from .remote_tower import BadArgument, _tool, scrub
 
 TOOL = Tool(
     name="send_engineering_note",
@@ -76,6 +76,50 @@ async def _bound_sender(client, base: str, actor: str) -> tuple[str, str]:
     return sender, token
 
 
+# The two 409 details ATS's external-note route raises (routers/messages.py).
+RECIPIENT_NOT_ACTIVE = "Recipient session is not active"
+REQUEST_ID_REUSED = "Request ID already used for different content"
+_RECIPIENT_FIELDS = ("status", "agent", "ticket_id", "ticket_role", "ticket_owner_session_id",
+                     "is_stale", "last_heartbeat", "completed_at")
+
+# #3841: what each delivery_state proves, and what none of them proves.
+DELIVERY_STATES = {
+    "submitted": "recorded in ATS; not yet shown to the recipient session",
+    "surfaced": "shown to the recipient session at least once (surface_count times)",
+    "acknowledged": "the recipient session confirmed receipt",
+    "not_implied": "none of these means the recipient accepted the work or did it",
+}
+
+
+def delivery_state(row: dict) -> str:
+    """submitted / surfaced / acknowledged, from the message row ATS stores."""
+    if row.get("acknowledged_at"):
+        return "acknowledged"
+    if row.get("first_surfaced_at") or (row.get("surface_count") or 0) > 0:
+        return "surfaced"
+    return "submitted"
+
+
+def _detail(response) -> str:
+    try:
+        detail = response.json().get("detail")
+    except Exception:  # noqa: BLE001 -- a non-JSON 409 is just "unknown"
+        return ""
+    return detail if isinstance(detail, str) else ""
+
+
+async def _recipient_state(client, base: str, target: str) -> dict:
+    """What ATS records about an addressed session that cannot receive a note."""
+    response = await client.get(f"{base}/api/sessions/{target}")
+    if response.status_code == 404:
+        return {"recipient_status": "no_such_session"}
+    response.raise_for_status()
+    row = response.json()
+    state = {key: row.get(key) for key in _RECIPIENT_FIELDS if row.get(key) is not None}
+    state["recipient_status"] = state.pop("status", "unknown")
+    return state
+
+
 async def send_note(client, base: str, actor: str, args: dict, request_id: str) -> list[TextContent]:
     target = str(uuid.UUID(args["recipient_session_id"]))
     body = args["body"].strip()
@@ -90,13 +134,33 @@ async def send_note(client, base: str, actor: str, args: dict, request_id: str) 
             "request_id": request_id, "kind": args["kind"], "body": body,
         },
     )
+    if response.status_code == 409:
+        detail = _detail(response)
+        if detail == RECIPIENT_NOT_ACTIVE:
+            # #3841: say plainly that the addressed session cannot receive the
+            # note, with what ATS knows about it. Nothing is recorded and the
+            # note is never routed to any other session on the caller's behalf.
+            raise BadArgument("RECIPIENT_UNAVAILABLE " + json.dumps({
+                "recipient_session_id": target, **await _recipient_state(client, base, target),
+                "recorded": False, "rerouted": False,
+                "next": "find the current owner with team_status or tower_task, then send to that session",
+            }))
+        if detail == REQUEST_ID_REUSED:
+            raise BadArgument("REQUEST_ID_CONFLICT " + json.dumps({
+                "request_id": request_id, "recorded": False,
+                "next": "this request_id already carries a different note; use a new request_id",
+            }))
     response.raise_for_status()
-    message = str(uuid.UUID(response.json()["id"]))
+    receipt = response.json()
+    message = str(uuid.UUID(receipt["id"]))
     if message != request_id:
         raise RuntimeError("ATS message receipt does not match the request")
     return [TextContent(type="text", text=json.dumps({
         "actor": actor, "target": target, "request_id": request_id,
         "message_id": message, "outcome": "recorded",
+        # An exact retry returns the stored row, which may already be surfaced
+        # or acknowledged; a first send is only "submitted".
+        "delivery_state": delivery_state(receipt), "delivery_states": DELIVERY_STATES,
     }))]
 
 
@@ -127,8 +191,10 @@ async def read_inbox(client, base: str, actor: str, args: dict) -> list[TextCont
         text = _external_body(row["body"])
         row["body"] = text[:1500]
         row["body_truncated"] = len(text) > 1500
+        row["delivery_state"] = delivery_state(row)
     return [TextContent(type="text", text=json.dumps({"actor": actor, "session_id": session,
-                                                     "messages": rows}))]
+                                                     "messages": rows,
+                                                     "delivery_states": DELIVERY_STATES}))]
 
 
 async def acknowledge_note(client, base: str, actor: str, args: dict) -> list[TextContent]:

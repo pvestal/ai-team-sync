@@ -29,7 +29,29 @@ _PKG = Path(__file__).resolve().parent
 # silently did not ship, which is how the first deploy reported commit
 # "unknown" while claiming success.
 
-_PROCESS_STARTED = time.time()
+
+
+def _process_start_epoch() -> float:
+    """When this PROCESS started, read from /proc -- not when this module was imported.
+
+    The remote MCP imports this module lazily, on its first ats_version call, so a
+    module-level time.time() reported that call as the start: on 2026-12-02 it said
+    "up since 14:12:53" for a process systemd started at 11:50:01 (#3841). Falls back
+    to import time where /proc is unavailable.
+    """
+    try:
+        with open("/proc/self/stat", "rb") as f:
+            # Fields after "pid (comm)": index 0 is field 3 (state), so field 22
+            # (starttime, in clock ticks after boot) is index 19.
+            start_ticks = int(f.read().rsplit(b")", 1)[1].split()[19])
+        with open("/proc/stat", "rb") as f:
+            boot = next(int(line.split()[1]) for line in f if line.startswith(b"btime "))
+        return boot + start_ticks / os.sysconf("SC_CLK_TCK")
+    except Exception:  # noqa: BLE001 -- identity() must never raise
+        return time.time()
+
+
+_PROCESS_STARTED = _process_start_epoch()
 
 
 def _from_stamp() -> dict[str, Any] | None:
