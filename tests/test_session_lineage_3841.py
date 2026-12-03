@@ -264,10 +264,14 @@ def test_delegate_without_repo_ignores_an_inherited_git_dir(tmp_path, monkeypatc
     monkeypatch.setattr(launch_spec, "validate_launchable",
                         lambda worker, mode, repo=None: (None, "/usr/bin/codex"))
     monkeypatch.setattr(cli, "_server_url", lambda: "http://localhost:8400")
-    result = CliRunner().invoke(cli.cli, [
+
+    def no_spawn(*a, **k):  # stop right after the child exists; nothing is launched
+        raise launch_spec.RoutingFailure("test: no worker")
+    monkeypatch.setattr(launch_spec, "build_launch", no_spawn)
+    # Not --dry-run: since #3843 a dry run creates no child session at all.
+    CliRunner().invoke(cli.cli, [
         "delegate", "--worker", "codex", "--mode", "VERIFY", "--parent-session", "p-lineage",
-        "--objective", "review", "--acceptance", "verdict", "--dry-run"])
-    assert result.exit_code == 0, result.output
+        "--objective", "review", "--acceptance", "verdict"])
     assert posts and posts[0]["repo_root"] == str((tmp_path / "work").resolve())
     assert posts[0]["branch"] == "feat/work"
 
