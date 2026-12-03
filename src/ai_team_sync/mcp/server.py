@@ -82,17 +82,14 @@ def get_git_branch(repo_root: str = "") -> str:
 
 
 def _ats_http(**kwargs) -> httpx.AsyncClient:
-    """An HTTP client for ATS. A loopback ATS is never reached through an
-    environment proxy: every request carries session capabilities in headers,
-    and httpx forwards plain-HTTP headers to the proxy (Codex b20a177c S2)."""
-    import ipaddress
-    from urllib.parse import urlparse
-    host = (urlparse(SERVER_URL).hostname or "").strip("[]")
-    try:
-        loopback = host == "localhost" or ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        loopback = False
-    return httpx.AsyncClient(trust_env=not loopback, **kwargs)
+    """An HTTP client for ATS, never routed through an environment proxy.
+
+    Every ATS request carries session capabilities in headers, and httpx
+    forwards plain-HTTP headers to a proxy (Codex b20a177c S2). Classifying the
+    host as loopback missed spellings such as 127.1 (confirmation 04946ace), and
+    ATS is a local coordination server a proxy never legitimately fronts, so the
+    environment is ignored for every ATS URL."""
+    return httpx.AsyncClient(trust_env=False, **kwargs)
 
 
 # Repo anchoring (ats-lockcheck-repo-anchoring-p01) is OPT-IN via the explicit

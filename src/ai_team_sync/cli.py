@@ -14,10 +14,15 @@ DEFAULT_SERVER = "http://localhost:8400"
 
 
 def _repo_root() -> str | None:
-    """Get git repo root, or None if not in a repo."""
+    """Git repo root of the current directory, or None if not in a repo.
+
+    Inherited GIT_* variables (GIT_DIR, GIT_WORK_TREE, ...) are dropped so they
+    cannot select another checkout (#3841, Codex confirmation 04946ace C2)."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     try:
         result = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True
+            ["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True,
+            env=env,
         )
         return result.stdout.strip()
     except (subprocess.CalledProcessError, FileNotFoundError):

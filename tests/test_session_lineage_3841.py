@@ -217,17 +217,59 @@ def test_the_delegate_launcher_sends_the_childs_repo_branch():
     assert '"branch": _repo_branch(repo or "")' in child_post
 
 
-@pytest.mark.parametrize("url,trusted", [("http://localhost:8400", False),
-                                         ("http://127.0.0.1:8400", False),
-                                         ("http://[::1]:8400", False),
-                                         ("http://ats.example:8400", True)])
-async def test_a_loopback_ats_is_never_reached_through_an_env_proxy(monkeypatch, url, trusted):
-    """Review r1 S2: httpx forwards plain-HTTP headers (session capabilities) to a
-    proxy taken from the environment."""
+@pytest.mark.parametrize("url", ["http://localhost:8400", "http://127.0.0.1:8400",
+                                 "http://[::1]:8400", "http://127.1:8400",
+                                 "http://2130706433:8400", "http://localhost.:8400",
+                                 "http://ats.example:8400"])
+async def test_ats_is_never_reached_through_an_env_proxy(monkeypatch, url):
+    """Review r1 S2 + confirmation 04946ace: httpx forwards plain-HTTP headers
+    (session capabilities) to an environment proxy; no ATS URL spelling may use one."""
     from ai_team_sync.mcp import server as mcp_server
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.invalid:3128")
     monkeypatch.setattr(mcp_server, "SERVER_URL", url)
     async with mcp_server._ats_http(timeout=1.0) as c:
-        assert c.trust_env is trusted
+        assert c.trust_env is False
+
+
+def test_delegate_without_repo_ignores_an_inherited_git_dir(tmp_path, monkeypatch):
+    """Confirmation 04946ace C2: with --repo omitted, `ats delegate` discovered the
+    repository through inherited GIT_DIR/GIT_WORK_TREE and recorded the wrong
+    checkout and branch for the child."""
+    import json as _json
+    import httpx as _httpx
+    from click.testing import CliRunner
+    from ai_team_sync import cli, launch_spec
+
+    _repo(tmp_path / "main", "main")
+    _repo(tmp_path / "work", "feat/work")
+    monkeypatch.chdir(tmp_path / "work")
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "main" / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(tmp_path / "main"))
+    posts = []
+
+    def handler(request):
+        if request.method == "POST" and request.url.path == "/api/delegations":
+            return _httpx.Response(201, json={"id": "d-lineage", "mode": "VERIFY",
+                                              "lease_expires_at": "2026-12-03T00:00:00Z"})
+        if request.method == "POST" and request.url.path == "/api/sessions":
+            posts.append(_json.loads(request.content))
+            return _httpx.Response(201, json={"id": "child-lineage"},
+                                   headers={"X-ATS-Approval-Token": "cap"})
+        return _httpx.Response(200, json={})
+
+    real_client = _httpx.Client
+    monkeypatch.setattr(cli.httpx, "Client",
+                        lambda *a, **k: real_client(transport=_httpx.MockTransport(handler),
+                                                    base_url="http://localhost:8400"))
+    monkeypatch.setattr(launch_spec, "validate_launchable",
+                        lambda worker, mode, repo=None: (None, "/usr/bin/codex"))
+    monkeypatch.setattr(cli, "_server_url", lambda: "http://localhost:8400")
+    result = CliRunner().invoke(cli.cli, [
+        "delegate", "--worker", "codex", "--mode", "VERIFY", "--parent-session", "p-lineage",
+        "--objective", "review", "--acceptance", "verdict", "--dry-run"])
+    assert result.exit_code == 0, result.output
+    assert posts and posts[0]["repo_root"] == str((tmp_path / "work").resolve())
+    assert posts[0]["branch"] == "feat/work"
 
 
 def test_unreadable_repo_gives_no_branch(tmp_path):
