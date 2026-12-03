@@ -122,3 +122,24 @@ def test_real_stdio_delegated_child_is_not_refused_after_its_first_call(
     for text in answers:
         assert "caller identity changed" not in text, text
         assert "Lock coverage" in text or "No locks" in text or "🔓" in text, text
+
+
+# Review aea322ee item 6: the fix is not specific to ":delegate". Any detected
+# agent name containing a colon (ATS_AGENT is free-form; README documents
+# "ollama:qwen2.5-coder") was refused after its first call on main, because the
+# check cut the stored label at the first colon. The comparison is now the
+# exact detected name, so the SAME caller keeps its context and any other
+# name, including one main's cut would have confused with it, is refused.
+
+def test_non_delegated_colon_label_keeps_its_context():
+    meta = {"threadId": THREAD, "sessionId": HOST}
+    first = cc.context_for_request(_server(meta), "ollama:qwen2.5-coder")
+    assert cc.context_for_request(_server(meta), "ollama:qwen2.5-coder") is first
+
+
+@pytest.mark.parametrize("second", ["ollama", "ollama:other-model", "codex"])
+def test_non_delegated_colon_label_change_is_refused(second):
+    meta = {"threadId": THREAD, "sessionId": HOST}
+    cc.context_for_request(_server(meta), "ollama:qwen2.5-coder")
+    with pytest.raises(cc.CallerContextError, match="caller identity changed"):
+        cc.context_for_request(_server(meta), second)
