@@ -587,7 +587,7 @@ async def _ticket_lifecycle(c: httpx.AsyncClient, a: dict[str, Any]) -> list[Tex
     if ticket < 1:
         return _text("ticket_id must be a positive ticket number.")
     item = a.get("work_item")
-    if item is not None and not lc.WORK_ITEM.match(str(item)):
+    if item is not None and not lc.WORK_ITEM.fullmatch(str(item)):
         return _text("work_item must be a lowercase slug (e.g. slice-b).")
     r = await c.get(f"{ATS_URL}/api/tickets/{ticket}/lifecycle",
                     params={"work_item": item} if item else None)

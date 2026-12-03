@@ -16,7 +16,8 @@ import pytest
 
 from ai_team_sync import lifecycle as lc
 from ai_team_sync.mcp import remote_readonly as rr
-from ai_team_sync.models import Delegation
+from ai_team_sync.models import Decision, Delegation, Session
+from tests.test_collab_s1_verdicts import item, verdict
 from ai_team_sync.routers import lifecycle as lifecycle_router
 
 TICKET = 3841
@@ -88,7 +89,7 @@ async def test_activity_locks_acks_and_commits_never_imply_progress(client):
     for derived in ("message_submitted", "message_surfaced", "message_acknowledged"):
         assert states[derived]["recorded"], derived
     surfaced = states["message_surfaced"]["entries"][0]
-    assert surfaced["channel"] == "mcp_inbox" and surfaced["recipient_session_id"] == owner
+    assert surfaced["channel"] == "mcp_inbox" and surfaced["surfaced_to_session_id"] == owner
     assert states["message_acknowledged"]["entries"][0]["acknowledged_by"] == owner
     for state in ("assignment_accepted", "implementation_started", "implementation_completed",
                   "review_completed", "release_authorized", "deployed", "verified_live",
@@ -176,7 +177,7 @@ async def test_release_authorization_cites_an_operator_ruling_echo_holds(client,
     owner, tok = await _new(client, "claude-code:owner")
     rev = [{"repo": "ai-team-sync", "commit": "7323a13"}]
     ruling = {"id": RULING, "authority": "operator", "effect": "ALLOW", "state": "current",
-              "prohibition": False, "ruling": "Release slice B at 7323a13",
+              "current": True, "prohibition": False, "ruling": "Release slice B at 7323a13",
               "author": {"type": "human", "name": "Patrick (operator)", "authenticated": True},
               "source": {"citation": "telegram callback 1"}, "created_at": "2026-12-03T01:50:00Z"}
 
@@ -255,3 +256,181 @@ def test_the_connector_text_is_concise_and_escapes_agent_text():
     assert " 7 ✓ Implementation completed: " in text and "[+1 earlier]" in text
     assert "‮" not in text and "\x1b" not in text and "\nforged: line" not in text
     assert "… [+" in text   # the evidence excerpt says it was cut
+
+
+# ---- review 9e1e31a7 (round 1): D1-D5 ------------------------------------------------
+
+async def test_a_work_item_filter_never_loses_older_evidence(client, db_session):
+    """D1: 200 newer records of another work item hid an older slice-b completion."""
+    owner, tok = await _new(client, "claude-code:owner")
+    await _record(client, owner, tok, "implementation_completed",
+                  revisions=[{"repo": "r", "commit": "7323a13"}])
+    for i in range(205):
+        db_session.add(Decision(session_id=owner, ticket_id=TICKET, record_kind="lifecycle",
+                                title="lifecycle implementation_started slice-d", chosen=json.dumps({
+                                    "state": "implementation_started", "work_item": "slice-d",
+                                    "evidence": f"e{i}", "revisions": []}), reasoning="e", files="[]"))
+    await db_session.commit()
+    only_b, raw = await _view(client, work_item="slice-b")
+    assert only_b["implementation_completed"]["recorded"] is True
+    everything, _ = await _view(client)
+    assert everything["implementation_started"]["count"] == 205     # a true count
+    assert len(everything["implementation_started"]["entries"]) == lc.MAX_ENTRIES_PER_STATE
+    assert set(raw["work_items"]) == {"slice-b", "slice-d"}
+
+
+async def test_a_surfacing_keeps_the_recipient_it_was_surfaced_to(client):
+    """D1: a readdress after surfacing must not rewrite who it was surfaced to."""
+    a, a_tok = await _new(client, "claude-code:alpha", role="contributor", scope=["x.py"])
+    b, _ = await _new(client, "claude-code:beta", role="reviewer")
+    sender, sender_tok = await _new(client, "codex:sender", role="reviewer")
+    note = (await client.post("/api/messages", json={
+        "sender_session_id": sender, "recipient_session_id": a,
+        "body": "for alpha"}, headers=auth(sender_tok))).json()     # takes alpha's ticket
+    assert (await client.post(f"/api/messages/{note['id']}/surface", json={
+        "recipient_session_id": a, "surface_id": "s-a", "channel": "mcp_inbox"},
+        headers=auth(a_tok))).status_code == 200
+    # The surfaced-to recipient ends without acknowledging, so the sender readdresses.
+    assert (await client.patch(f"/api/sessions/{a}", json={"status": "completed"},
+                               headers=auth(a_tok))).status_code == 200
+    moved = await client.post(f"/api/messages/{note['id']}/readdress", json={
+        "sender_session_id": sender, "recipient_session_id": b}, headers=auth(sender_tok))
+    assert moved.status_code == 200, moved.text
+    states, _ = await _view(client)
+    assert states["message_surfaced"]["entries"][0]["surfaced_to_session_id"] == a
+
+
+async def test_a_review_carries_its_return_time_and_no_result_is_not_a_review(client):
+    """D1 + D2: a returned verdict has its own time; NO_RESULT never counts."""
+    parent, _ = await _new(client, "claude-code:owner")
+    for structured in ({"verdict_code": "NO_RESULT", "reason": "nothing came back"},
+                       verdict("BLOCK", item("1", severity="material_correctness",
+                                             category="behavior"))):
+        d = (await client.post("/api/delegations", json={
+            "parent_session_id": parent, "delegated_worker": "codex", "mode": "VERIFY",
+            "parent_task": str(TICKET), "acceptance": "per-item verdict"})).json()
+        made = await client.post("/api/sessions", json={
+            "developer": "pvestal", "agent": "codex:delegate", "scope": [],
+            "delegation_id": d["id"]})
+        child, child_tok = made.json()["id"], made.headers["X-ATS-Approval-Token"]
+        ret = await client.post(f"/api/delegations/{d['id']}/return", json={
+            "result_summary": "see verdict", "actor_session_id": child,
+            "structured_verdict": structured}, headers=auth(child_tok))
+        assert ret.status_code == 200, ret.text
+    states, _ = await _view(client)
+    review = states["review_completed"]
+    assert review["count"] == 1 and review["entries"][0]["verdict"] == "BLOCK"
+    entry = review["entries"][0]
+    assert entry["at"] and entry["time_source"] == "returned_at"
+    assert entry["requested_by_session_id"] == parent
+
+
+@pytest.mark.parametrize("change,why", [
+    ({"state": "history", "current": False, "effect": "BLOCK"}, "is not current"),
+    ({"state": "history", "current": False}, "is not current"),
+    ({"effect": "WARN"}, "is not an approval"),
+    ({"effect": "BLOCK", "prohibition": True}, "is not an approval"),
+])
+async def test_only_a_current_operator_approval_authorizes(client, monkeypatch, change, why):
+    """D3: Echo puts revoked rulings in history with prohibition=False."""
+    owner, tok = await _new(client, "claude-code:owner")
+    ruling = {"id": RULING, "authority": "operator", "effect": "ALLOW", "state": "current",
+              "current": True, "prohibition": False, "ruling": "r",
+              "author": {"name": "Patrick (operator)", "authenticated": True}, **change}
+    bucket = "history" if change.get("state") == "history" else "current"
+
+    async def env(ticket_id):
+        return {"task_context": {"operator_rulings": {
+            "current": [ruling] if bucket == "current" else [],
+            "history": [ruling] if bucket == "history" else []}}}
+    monkeypatch.setattr(lifecycle_router, "_ticket_envelope", env)
+    for state in ("release_authorized", "operational_acceptance"):
+        refused = await _record(client, owner, tok, state, expect=403, operator_ruling_id=RULING,
+                                revisions=[{"repo": "r", "commit": "7323a13"}])
+        assert why in refused["detail"]["message"]
+
+
+async def test_a_failed_restart_is_not_a_deployment(client):
+    owner, tok = await _new(client, "claude-code:owner")
+    failed = (await client.post("/api/restarts", json={
+        "unit": "ats-server", "session_id": owner, "reason": "release", "outcome": "failed"})).json()
+    refused = await _record(client, owner, tok, "deployed", expect=409,
+                            revisions=[{"repo": "r", "commit": "7323a13"}], restart_ids=[failed["id"]])
+    assert refused["detail"]["error"] == "restart_not_completed"
+
+
+async def test_a_writer_that_completed_during_the_echo_lookup_records_nothing(
+        client, db_session, monkeypatch):
+    owner, tok = await _new(client, "claude-code:owner")
+
+    async def env(ticket_id):
+        row = await db_session.get(Session, owner)
+        row.status = "completed"
+        await db_session.commit()
+        return {"task_context": {"operator_rulings": {"current": [{
+            "id": RULING, "authority": "operator", "effect": "ALLOW", "state": "current",
+            "current": True, "prohibition": False}], "history": []}}}
+    monkeypatch.setattr(lifecycle_router, "_ticket_envelope", env)
+    refused = await _record(client, owner, tok, "release_authorized", expect=409,
+                            operator_ruling_id=RULING, revisions=[{"repo": "r", "commit": "7323a13"}])
+    assert refused["detail"]["error"] == "session_not_active"
+    states, _ = await _view(client)
+    assert not states["release_authorized"]["recorded"]
+
+
+async def test_a_commit_with_a_trailing_newline_is_refused(client):
+    owner, tok = await _new(client, "claude-code:owner")
+    refused = await _record(client, owner, tok, "implementation_started", expect=422,
+                            revisions=[{"repo": "r", "commit": "7defa73\n"}])
+    assert refused["detail"]["error"] == "bad_revisions"
+
+
+async def test_values_read_from_other_records_are_capped(client, db_session):
+    """D4: a 2 MiB reviewed.repo made the response exceed the connector's byte cap."""
+    owner, _ = await _new(client, "claude-code:owner")
+    db_session.add(Delegation(
+        parent_session_id=owner, parent_task=str(TICKET), delegating_worker="claude-code",
+        delegated_worker="codex", mode="VERIFY", repo_root=ROOT, scope="[]", objective="o",
+        acceptance="a", prohibitions="[]", lease_expires_at=datetime.now(timezone.utc),
+        state="returned", result_summary="", evidence="", verdict="", effective_verdict="PASS",
+        returned_at=datetime.now(timezone.utc),
+        structured_verdict=json.dumps({"reviewed": {"repo": "r" * (2 * 1024 * 1024),
+                                                    "head_sha": "7323a13"}})))
+    await db_session.commit()
+    r = await client.get(f"/api/tickets/{TICKET}/lifecycle")
+    assert r.status_code == 200 and len(r.content) < 20_000
+
+
+def test_the_text_names_who_is_responsible_for_each_derived_state():
+    """D4: the surfaced line named the sender; review lines omitted the requester."""
+    view = {"ticket_id": TICKET, "work_item": None, "work_items": [], "rule": "r",
+            "states": [{"state": k, "label": lbl, "count": 0, "entries": []} for k, lbl in lc.STATES]}
+    view["states"][2] = {"state": "message_surfaced", "label": "Message surfaced", "count": 1,
+                         "entries": [{"at": "t", "sender_agent": "codex:sender",
+                                      "sender_session_id": "aaaaaaaa-1", "surfaced_to_agent": "claude-code:alpha",
+                                      "surfaced_to_session_id": "bbbbbbbb-2", "channel": "mcp_inbox",
+                                      "source": "ats message m"}]}
+    view["states"][7] = {"state": "review_completed", "label": "Independent review completed",
+                         "count": 1, "entries": [{"at": "t", "verdict": "PASS", "reviewer_worker": "codex",
+                                                  "reviewer_session_id": "cccccccc-3",
+                                                  "requested_by_session_id": "dddddddd-4",
+                                                  "source": "ats VERIFY delegation d"}]}
+    text = lc.format_lifecycle(view)
+    assert "to claude-code:alpha bbbbbbbb via mcp_inbox" in text
+    assert "reviewer codex cccccccc for dddddddd" in text
+
+
+async def test_lifecycle_records_never_crowd_out_decisions(client):
+    """D5: decision history and decision counts are for decisions."""
+    owner, tok = await _new(client, "claude-code:owner")
+    plain = await client.post("/api/decisions", json={
+        "session_id": owner, "ticket_id": TICKET, "title": "use the decisions table",
+        "chosen": "reuse"}, headers=auth(tok))
+    assert plain.status_code == 201, plain.text
+    await _record(client, owner, tok, "assignment_accepted")
+    history = (await client.get("/api/decisions", params={"ticket_id": TICKET, "limit": 1})).json()
+    assert [d["title"] for d in history] == ["use the decisions table"]
+    kinds = (await client.get("/api/decisions", params={"ticket_id": TICKET,
+                                                         "record_kind": "lifecycle"})).json()
+    assert len(kinds) == 1
+    assert (await client.get(f"/api/sessions/{owner}")).json()["decision_count"] == 1

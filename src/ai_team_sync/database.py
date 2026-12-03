@@ -79,6 +79,7 @@ _COLUMN_MIGRATIONS = [
     ("delegations", "verdict_code", "VARCHAR(30) DEFAULT ''"),
     ("delegations", "effective_verdict", "VARCHAR(30) DEFAULT ''"),
     ("delegations", "structured_verdict", "TEXT DEFAULT ''"),
+    ("delegations", "returned_at", "TIMESTAMP"),  # #3841 slice D
 ]
 
 # One live owner per ticket per OS account (#3585). A partial UNIQUE index, so

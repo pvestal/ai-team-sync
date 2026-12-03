@@ -354,7 +354,8 @@ def _session_to_response(s: Session, uncommitted_cache: dict[str, list[str]] | N
         last_heartbeat=s.last_heartbeat,
         summary=s.summary,
         lock_count=len(s.locks) if s.locks else 0,
-        decision_count=len(s.decisions) if s.decisions else 0,
+        decision_count=(sum(1 for d in s.decisions if getattr(d, "record_kind", "") != "lifecycle")
+                        if s.decisions else 0),
         commit_count=len(s.commits) if s.commits else 0,
         parent_session_id=getattr(s, "parent_session_id", None),
         last_commit=last.commit_hash if last else None,

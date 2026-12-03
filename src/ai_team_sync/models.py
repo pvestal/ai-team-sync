@@ -478,6 +478,10 @@ class Delegation(Base):
     structured_verdict: Mapped[str] = mapped_column(Text, default="")  # JSON object
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # When the worker RETURNED (open -> returned), so a review's completion has
+    # its own time (#3841 slice D, Codex 9e1e31a7 D1). NULL on rows returned
+    # before the column existed.
+    returned_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 # Read-only operator projections page by (lifecycle timestamp, primary key).

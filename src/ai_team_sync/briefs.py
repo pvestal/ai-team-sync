@@ -726,7 +726,8 @@ async def build_brief(db: AsyncSession, *, objective: str, repo_root: str = "",
         and not (caller_session_id and lk.session_id == caller_session_id)
     ]
 
-    decision_query = select(Decision).options(selectinload(Decision.session))
+    decision_query = (select(Decision).options(selectinload(Decision.session))
+                      .where(Decision.record_kind != "lifecycle"))  # #3841 slice D
     if task_id is not None:
         decision_query = decision_query.where(Decision.ticket_id == task_id)
     decision_rows = (await db.execute(

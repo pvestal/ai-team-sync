@@ -152,6 +152,10 @@ async def list_decisions(
     query = select(Decision).order_by(Decision.created_at.desc())
     if record_kind:
         query = query.where(Decision.record_kind == record_kind)
+    else:
+        # #3841 slice D (Codex 9e1e31a7 D5): lifecycle records are read through
+        # /api/tickets/{id}/lifecycle; they never crowd decisions out of a limit.
+        query = query.where(Decision.record_kind != "lifecycle")
     if repository:
         return await _decisions_of_repository(db, query, repository, session_id=session_id,
                                               ticket_id=ticket_id, since=since,

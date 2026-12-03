@@ -51,6 +51,9 @@ NEEDS_REVISIONS = frozenset({
     "implementation_started", "implementation_completed", "release_authorized",
     "deployed", "verified_live"})
 NEEDS_OPERATOR_RULING = frozenset({"release_authorized", "operational_acceptance"})
+# A review is completed only with a real verdict; NO_RESULT is a run that
+# produced none (Codex 9e1e31a7 D2).
+REVIEW_VERDICTS = ("PASS", "PASS_WITH_CITATION", "BLOCK")
 
 WORK_ITEM = re.compile(r"^[a-z0-9][a-z0-9._-]{0,79}$")
 COMMIT = re.compile(r"^[0-9a-f]{7,40}$")
@@ -72,7 +75,7 @@ def validate_record(body: dict[str, Any]) -> None:
         derived = " (read from ATS's own records, never written)" if state in DERIVED_STATES else ""
         raise LifecycleRefused(422, "unknown_state",
                                f"state must be one of {sorted(RECORDED_STATES)}; got {state!r}{derived}")
-    if not WORK_ITEM.match(str(body.get("work_item") or "")):
+    if not WORK_ITEM.fullmatch(str(body.get("work_item") or "")):
         raise LifecycleRefused(422, "bad_work_item",
                                "work_item must be a lowercase slug (e.g. slice-b), 1-80 characters")
     evidence = str(body.get("evidence") or "").strip()
@@ -83,20 +86,20 @@ def validate_record(body: dict[str, Any]) -> None:
     if not isinstance(revisions, list) or len(revisions) > 10:
         raise LifecycleRefused(422, "bad_revisions", "revisions must be a list of at most 10")
     for r in revisions:
-        if (not isinstance(r, dict) or not COMMIT.match(str(r.get("commit") or ""))
+        if (not isinstance(r, dict) or not COMMIT.fullmatch(str(r.get("commit") or ""))
                 or not str(r.get("repo") or "").strip() or len(str(r.get("repo"))) > 200):
             raise LifecycleRefused(422, "bad_revisions",
                                    "each revision is {repo, commit} with a 7-40 hex commit")
     if state in NEEDS_REVISIONS and not revisions:
         raise LifecycleRefused(422, "revisions_required",
                                f"{state} needs the exact revision(s) it concerns")
-    if state in NEEDS_OPERATOR_RULING and not _UUID.match(str(body.get("operator_ruling_id") or "")):
+    if state in NEEDS_OPERATOR_RULING and not _UUID.fullmatch(str(body.get("operator_ruling_id") or "")):
         raise LifecycleRefused(422, "operator_ruling_required",
                                f"{state} must cite the operator ruling (Echo decision id) that grants it")
     if state == "deployed":
         restarts = body.get("restart_ids") or []
         if (not isinstance(restarts, list) or not restarts or len(restarts) > 10
-                or not all(_UUID.match(str(x)) for x in restarts)):
+                or not all(_UUID.fullmatch(str(x)) for x in restarts)):
             raise LifecycleRefused(422, "restart_records_required",
                                    "deployed must cite the restart record(s) (record_restart ids)")
     if state == "assignment_proposed" and not (str(body.get("responsible") or "").strip()
@@ -106,13 +109,31 @@ def validate_record(body: dict[str, Any]) -> None:
                                "(responsible_session_id or responsible)")
 
 
-def find_ruling(envelope: dict[str, Any], ruling_id: str) -> dict[str, Any] | None:
-    """The operator ruling `ruling_id` from a ticket's Echo envelope, or None."""
+def find_ruling(envelope: dict[str, Any], ruling_id: str) -> tuple[dict[str, Any] | None, str]:
+    """(ruling, bucket) for `ruling_id` in a ticket's Echo envelope; (None, "") if absent."""
     rulings = ((envelope.get("task_context") or {}).get("operator_rulings") or {})
     for bucket in ("current", "history"):
         for r in rulings.get(bucket) or []:
             if isinstance(r, dict) and str(r.get("id")) == ruling_id:
-                return r
+                return r, bucket
+    return None, ""
+
+
+def ruling_grant_problem(ruling: dict[str, Any] | None, bucket: str, ruling_id: str,
+                         ticket_id: int) -> str | None:
+    """Why this ruling does not grant a release / acceptance, or None when it does.
+
+    Only a CURRENT operator approval counts: Echo projects a revoked or superseded
+    ruling into history with prohibition=False whatever its effect (Codex 9e1e31a7
+    D3), so history, BLOCK, WARN and NONE rulings never grant anything."""
+    if ruling is None:
+        return f"Echo holds no operator ruling {ruling_id} on ticket #{ticket_id}"
+    if str(ruling.get("authority") or "") != "operator":
+        return f"ruling {ruling_id} is not the operator's (authority {ruling.get('authority')!r})"
+    if bucket != "current" or ruling.get("current") is not True or ruling.get("state") != "current":
+        return f"ruling {ruling_id} is not current on ticket #{ticket_id} (state {ruling.get('state')!r})"
+    if ruling.get("effect") != "ALLOW" or ruling.get("prohibition") is True:
+        return f"ruling {ruling_id} is not an approval (effect {ruling.get('effect')!r})"
     return None
 
 
@@ -150,14 +171,24 @@ def record_entry(decision, recorder) -> dict[str, Any]:
     return entry
 
 
-def _who(e: dict[str, Any]) -> str:
-    for agent_key, sid_key in (("recorded_by_agent", "recorded_by_session_id"),
-                               ("sender_agent", "sender_session_id"),
-                               ("reviewer_worker", "reviewer_session_id")):
-        if e.get(agent_key) or e.get(sid_key):
-            sid = str(e.get(sid_key) or "")
-            return f"{e.get(agent_key) or '?'} {sid[:8]}".strip()
-    return "?"
+def _sid(v: Any) -> str:
+    return str(v or "?")[:8]
+
+
+def _who(state: str, e: dict[str, Any]) -> str:
+    """Who acted and who is responsible, per state (Codex 9e1e31a7 D4)."""
+    if state == "message_submitted":
+        return (f"from {e.get('sender_agent') or '?'} {_sid(e.get('sender_session_id'))} "
+                f"to {_sid(e.get('recipient_session_id'))}")
+    if state == "message_surfaced":
+        return (f"to {e.get('surfaced_to_agent') or '?'} {_sid(e.get('surfaced_to_session_id'))}"
+                + (f" via {e['channel']}" if e.get("channel") else ""))
+    if state == "message_acknowledged":
+        return f"by {e.get('acknowledged_by_agent') or '?'} {_sid(e.get('acknowledged_by'))}"
+    if state == "review_completed":
+        return (f"reviewer {e.get('reviewer_worker') or '?'} {_sid(e.get('reviewer_session_id'))} "
+                f"for {_sid(e.get('requested_by_session_id'))}")
+    return f"by {e.get('recorded_by_agent') or '?'} {_sid(e.get('recorded_by_session_id'))}"
 
 
 def _revs(e: dict[str, Any]) -> str:
@@ -174,12 +205,13 @@ def format_lifecycle(view: dict[str, Any], esc=lambda s: str(s)) -> str:
              f"({'work item ' + esc(item) if item else 'all work items'}; recorded work items: "
              f"{', '.join(esc(w) for w in view.get('work_items') or []) or 'none'})"]
     for n, s in enumerate(view.get("states") or [], 1):
+        state = s.get("state")
         entries = s.get("entries") or []
         if not entries:
             lines.append(f"{n:2d} · {s.get('label')}: not recorded")
             continue
         e = entries[0]
-        parts = [str(e.get("at") or "?"), f"by {esc(_who(e))}"]
+        parts = [esc(e.get("at") or "time not recorded"), esc(_who(state, e))]
         if e.get("responsible"):
             parts.append(f"responsible {esc(e['responsible'])}")
         if e.get("verdict"):

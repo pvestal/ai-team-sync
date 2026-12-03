@@ -409,7 +409,8 @@ async def return_delegation(delegation_id: str, body: DelegationReturn, request:
     # open -> returned exactly once (#3585): compare-and-set on the state, so
     # two simultaneous returns cannot both write; the loser sees what won.
     values = {"state": "returned", "result_summary": body.result_summary,
-              "evidence": json.dumps(body.evidence)}
+              "evidence": json.dumps(body.evidence),
+              "returned_at": datetime.now(timezone.utc)}
     if stored_verdict is not None:
         values.update(verdict_code=stored_verdict["verdict_code"],
                       effective_verdict=stored_verdict["effective_verdict"],
