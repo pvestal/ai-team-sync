@@ -93,7 +93,11 @@ class _RecordingClient:
         PATCH_HEADERS.append(headers or {})
         authorized = (headers or {}).get("X-ATS-Approval-Token") == CHILD_TOKEN
         refused = _RecordingClient.reject_finalization or not authorized
-        return _Resp(403 if refused else 200, {})
+        # The real route answers with the session (SessionResponse), and the
+        # supervisor now counts completion only when that body says so (#3843).
+        return _Resp(403 if refused else 200,
+                     {} if refused else {"id": url.rsplit("/", 1)[-1],
+                                         "status": (json or {}).get("status", "active")})
 
 
 def _patch_calls():

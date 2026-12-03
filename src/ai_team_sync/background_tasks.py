@@ -17,7 +17,8 @@ from ai_team_sync.config import settings
 from ai_team_sync.database import get_db
 from ai_team_sync.git_utils import uncommitted_for_scope
 from ai_team_sync.admission import ADMISSION_RECORD_KIND
-from ai_team_sync.models import CommitRecord, Decision, OverrideRequest, ScopeLock, Session
+from ai_team_sync.models import (CommitRecord, Decision, Delegation, OverrideRequest,
+                                 ScopeLock, Session)
 from ai_team_sync.scope_paths import canonical_root
 from ai_team_sync.events import broadcast_event
 
@@ -174,7 +175,28 @@ async def auto_complete_stale_sessions(db: AsyncSession) -> int:
             _aware(t) for t in
             (sess.started_at, last_lock, last_commit, last_decision, sess.last_heartbeat) if t)
         cutoff = fast_cutoff if sess.last_heartbeat is not None else slow_cutoff
+        if sess.last_heartbeat is None and await _delegation_over(sess):
+            cutoff = fast_cutoff
         return last_activity < cutoff, last_activity
+
+    async def _delegation_over(sess) -> bool:
+        """#3843: a delegated child that never heartbeated, whose delegation its
+        parent closed or rejected or whose lease ran out, waits the heartbeat
+        window (20 min) instead of the 4 h one. Nobody may hold its capability
+        (its launcher is gone), and 4 h of held locks blocked an
+        operator-authorized #2490 launch on 2026-12-02. It is completed by this
+        reaper's own path -- journaled locks, completion events -- so a worker
+        that was alive after all is resurrected by its first heartbeat."""
+        delegation_id = getattr(sess, "delegation_id", None)
+        if not delegation_id:
+            return False
+        d = await db.get(Delegation, delegation_id)
+        if d is None:
+            return False
+        if d.state in ("closed", "rejected"):
+            return True
+        lease_end = _aware(d.lease_expires_at)
+        return lease_end is not None and lease_end < now
 
     # Pass 1, unserialized reads only: who LOOKS idle, kept as plain values.
     from ai_team_sync import external_reviewer

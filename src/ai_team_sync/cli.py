@@ -29,6 +29,28 @@ def _repo_root() -> str | None:
         return None
 
 
+def _finalize_child(server: str, child_id: str, token: str, summary: str) -> str | None:
+    """Complete a delegated child with its own capability (#3843).
+
+    Returns None only when ATS answered 200 with the session completed; any
+    other answer (a redirect, a refusal, an unreadable body, a transport
+    error) is returned as the problem, never reported as success."""
+    try:
+        with httpx.Client(timeout=30) as c:
+            r = c.patch(f"{server}/api/sessions/{child_id}",
+                        json={"status": "completed", "summary": summary},
+                        headers={"X-ATS-Approval-Token": token})
+    except httpx.HTTPError as exc:
+        return type(exc).__name__
+    if r.status_code != 200:
+        return f"HTTP {r.status_code}"
+    try:
+        status = r.json().get("status")
+    except ValueError:
+        return "unreadable reply"
+    return None if status == "completed" else f"session still {status!r}"
+
+
 def _load_team_config() -> dict:
     """Load .ai-team-sync.toml from repo root if it exists."""
     from ai_team_sync.config import load_team_config
@@ -819,20 +841,44 @@ def delegate(parent_task, parent_session, worker, mode, scope, repo, objective,
             sys.exit(2)
         d = resp.json()
 
-        child = c.post(f"{server}/api/sessions", json={
-            "developer": _get_developer(), "agent": f"{worker}:delegate",
-            # A READ_ONLY/VERIFY child claims nothing; the server refuses it anyway.
-            "scope": list(scope) if mode == "IMPLEMENT" else [],
-            "description": f"delegated {mode} for task {parent_task or '-'}: {objective}",
-            "repo_root": repo, "delegation_id": d["id"],
-            # #3841: the branch the child works on, read from its own repo.
-            "branch": _repo_branch(repo or ""),
-        })
-        if child.status_code >= 400:
-            click.echo(f"child session refused: {child.text}", err=True)
-            sys.exit(2)
-        child_id = child.json()["id"]
-        child_approval_token = child.headers.get("X-ATS-Approval-Token", "")
+        # #3843: a dry run launches nothing, so it creates no child session and
+        # therefore can leave no live session and no lock behind.
+        child_id, child_approval_token = None, ""
+        if not dry_run:
+            child = c.post(f"{server}/api/sessions", json={
+                "developer": _get_developer(), "agent": f"{worker}:delegate",
+                # A READ_ONLY/VERIFY child claims nothing; the server refuses it anyway.
+                "scope": list(scope) if mode == "IMPLEMENT" else [],
+                "description": f"delegated {mode} for task {parent_task or '-'}: {objective}",
+                "repo_root": repo, "delegation_id": d["id"],
+                # #3841: the branch the child works on, read from its own repo.
+                "branch": _repo_branch(repo or ""),
+            })
+            if child.status_code >= 400:
+                click.echo(f"child session refused: {child.text}", err=True)
+                sys.exit(2)
+            child_id = child.json()["id"]
+            child_approval_token = child.headers.get("X-ATS-Approval-Token", "")
+            # #3843: the child is finalized on EVERY exit from here on -- a launch
+            # that fails to build, Ctrl-C during the run, an exception or
+            # sys.exit -- not only after a run that returns normally. click runs
+            # close callbacks however the command ends; once the normal path
+            # below has made its one attempt this is a no-op (a refused attempt
+            # is reported there, never blindly repeated).
+            child_state = {"attempted": False}
+
+            def _finalize_on_exit() -> None:
+                if child_state["attempted"]:
+                    return
+                child_state["attempted"] = True
+                problem = _finalize_child(server, child_id, child_approval_token,
+                                          f"delegated {mode}: launcher exited before "
+                                          "finalizing")
+                if problem:
+                    click.echo(f"WARNING: child session {child_id} was NOT finalized "
+                               f"({problem}); it will be reaped on inactivity.", err=True)
+
+            click.get_current_context().call_on_close(_finalize_on_exit)
 
         brief = ""
         try:
@@ -877,28 +923,24 @@ def delegate(parent_task, parent_session, worker, mode, scope, repo, objective,
         review_tests_text=(review.packet_text() if review else ""))
 
     if dry_run:
-        # #3843: nothing will ever run as this child, so it must not stay live
-        # holding its scope locks with a capability nobody keeps. Finalize it with
-        # that capability before returning; say so if that fails.
-        finalized = None
+        # #3843: nothing will run, so the record is closed as a dry run straight
+        # away by its parent; there is no child to finalize.
+        closed = None
         try:
             with httpx.Client(timeout=30) as c:
-                finalized = c.patch(
-                    f"{server}/api/sessions/{child_id}",
-                    json={"status": "completed",
-                          "summary": "dry run: packet printed, nothing launched"},
-                    headers={"X-ATS-Approval-Token": child_approval_token})
+                closed = c.post(f"{server}/api/delegations/{d['id']}/close",
+                                json={"state": "rejected",
+                                      "verdict": "dry run: packet printed, nothing launched",
+                                      "actor_session_id": parent_session})
         except httpx.HTTPError as exc:
-            click.echo(f"WARNING: dry-run child {child_id} was NOT completed "
-                       f"({type(exc).__name__}); close the delegation to release it.",
-                       err=True)
-        if finalized is not None and finalized.status_code >= 400:
-            click.echo(f"WARNING: dry-run child {child_id} was NOT completed "
-                       f"(HTTP {finalized.status_code}); close the delegation to "
-                       "release it.", err=True)
-        click.echo(json.dumps({"delegation": d, "child_session": child_id,
-                               "child_completed": bool(finalized is not None
-                                                       and finalized.status_code < 400),
+            click.echo(f"WARNING: dry-run delegation {d['id']} was not closed "
+                       f"({type(exc).__name__}); it holds no session or lock.", err=True)
+        if closed is not None and closed.status_code != 200:
+            click.echo(f"WARNING: dry-run delegation {d['id']} was not closed "
+                       f"(HTTP {closed.status_code}); it holds no session or lock.", err=True)
+        click.echo(json.dumps({"delegation": d, "child_session": None,
+                               "delegation_closed": bool(closed is not None
+                                                         and closed.status_code == 200),
                                "packet": packet}, indent=2))
         return
 
@@ -1002,19 +1044,14 @@ def delegate(parent_task, parent_session, worker, mode, scope, repo, objective,
                 effective_verdict = ret.json().get("effective_verdict")
         except Exception as exc:  # noqa: BLE001
             return_state = f"return_error: {type(exc).__name__}"
-        try:
-            finalized = c.patch(
-                f"{server}/api/sessions/{child_id}",
-                json={"status": "completed",
-                      "summary": f"delegated {mode}: {objective[:120]}"},
-                headers={"X-ATS-Approval-Token": child_approval_token})
-            if finalized.status_code >= 400:
-                raise RuntimeError(f"HTTP {finalized.status_code}")
-        except Exception as exc:  # noqa: BLE001
+        child_state["attempted"] = True
+        problem = _finalize_child(server, child_id, child_approval_token,
+                                  f"delegated {mode}: {objective[:120]}")
+        if problem:
             # Loud, because an unfinalized child IS the orphan condition and must
             # not be discoverable only by reading the board later.
             click.echo(f"WARNING: child session {child_id} was NOT finalized "
-                       f"({type(exc).__name__}: {exc}) — it will be reaped on "
+                       f"({problem}) — it will be reaped on "
                        f"inactivity rather than closed by its supervisor.",
                        err=True)
 
