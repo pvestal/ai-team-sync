@@ -124,6 +124,8 @@ async def _recipient_state(client, base: str, target: str) -> dict:
             return {"recipient_status": "no_such_session"}
         response.raise_for_status()
         row = response.json()
+        if not isinstance(row, dict):  # #3841 residual: not the declared SessionResponse
+            return {"recipient_status": "lookup_failed"}
     except Exception:  # noqa: BLE001 -- context lookup only; the refusal stands
         return {"recipient_status": "lookup_failed"}
     state = {key: row.get(key) for key in _RECIPIENT_FIELDS if row.get(key) is not None}

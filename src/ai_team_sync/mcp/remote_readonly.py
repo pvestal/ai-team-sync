@@ -364,6 +364,35 @@ async def _decisions(c: httpx.AsyncClient, a: dict[str, Any]) -> list[TextConten
     return _text("\n".join(out))
 
 
+# #3841 slice B: team_status is a concise board, not a dump of every brief. A
+# delegated session's description can run to several KB; the board shows an
+# excerpt and says, with a count, what it left out and where the rest is.
+_DESC_EXCERPT_CHARS = 200
+_SCOPE_SHOWN = 8
+_DETAIL_DESCRIPTION_CHARS = 4000
+
+
+def _excerpt(text: Any, limit: int, where: str) -> str:
+    flat = " ".join(str(text or "").split())
+    if len(flat) <= limit:
+        return flat
+    return f"{flat[:limit]}… [+{len(flat) - limit} chars: {where}]"
+
+
+def _lineage(s: dict[str, Any]) -> str:
+    """Parent, branch, latest recorded commit and lock count, when ATS has them."""
+    parts = []
+    if s.get("parent_session_id"):
+        parts.append(f"parent {s['parent_session_id']}")
+    if s.get("branch"):
+        parts.append(f"branch {s['branch']}")
+    if s.get("last_commit"):
+        parts.append(f"last commit {str(s['last_commit'])[:12]} at {s.get('last_commit_at')}")
+    if s.get("lock_count"):
+        parts.append(f"{s['lock_count']} lock(s)")
+    return " · ".join(parts)
+
+
 async def _team_status(c: httpx.AsyncClient, a: dict[str, Any]) -> list[TextContent]:
     r = await c.get(f"{ATS_URL}/api/sessions", params={"status": "active"})
     r.raise_for_status()
@@ -387,9 +416,15 @@ async def _team_status(c: httpx.AsyncClient, a: dict[str, Any]) -> list[TextCont
         elif s.get("lifecycle_key"):
             labels.append("interactive" if s.get("ticket_id") or s.get("scope") else "presence only")
         out.append(f"- {s.get('agent')} session {s.get('id')}{ticket} ({', '.join(labels)}){stale}")
-        out.append(f"  {s.get('description')}")
+        lineage = _lineage(s)
+        if lineage:
+            out.append(f"  {lineage}")
+        out.append(f"  {_excerpt(s.get('description'), _DESC_EXCERPT_CHARS, 'get_session_details')}")
         if s.get("scope"):
-            out.append(f"  scope: {', '.join(s['scope'])}")
+            scope = [str(p) for p in s["scope"]]
+            more = len(scope) - _SCOPE_SHOWN
+            out.append(f"  scope: {', '.join(scope[:_SCOPE_SHOWN])}"
+                       + (f" … [+{more} more: get_session_details]" if more > 0 else ""))
         out.append("")
     return _text("\n".join(out))
 
@@ -404,9 +439,13 @@ async def _session_details(c: httpx.AsyncClient, a: dict[str, Any]) -> list[Text
     r.raise_for_status()
     d = r.json()
     keys = ("id", "agent", "developer", "status", "ticket_id", "ticket_role", "is_delegated", "is_stale",
-            "idle_seconds", "branch", "repo_root",
+            "idle_seconds", "parent_session_id", "branch", "repo_root",
+            "last_commit", "last_commit_at", "commit_count",
             "description", "scope", "lock_count", "decision_count", "started_at",
             "summary")
+    if isinstance(d.get("description"), str):
+        d["description"] = _excerpt(d["description"], _DETAIL_DESCRIPTION_CHARS,
+                                    "truncated for this tool")
     return _text("\n".join(f"{k}: {d.get(k)}" for k in keys if d.get(k) not in (None, "", [])))
 
 
