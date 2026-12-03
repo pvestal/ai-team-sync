@@ -116,6 +116,9 @@ class Session(Base):
     # .yield_ownership_if_taken): ownership released as abandoned is not
     # reclaimed by a heartbeat. Kept after a return, as history.
     released_as_abandoned: Mapped[str] = mapped_column(Text, default="", server_default="")
+    # #3844: when the holder last paused the session (its own PATCH). The
+    # paused-abandonment rule counts it as activity: a pause is the holder acting.
+    paused_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # The lanes resurrection REFUSED to give back, as a JSON list of patterns
     # (#2760 item 3). Durable because the authority question outlives the request
     # that answered it: the heartbeat response carries `locks_not_restored`, but

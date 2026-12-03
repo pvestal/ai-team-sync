@@ -262,7 +262,8 @@ _IN_PROCESS_TARGETING_TOOLS = frozenset({
     "release_abandoned_session"})
 
 
-RELEASE_LABEL = "Release"
+from ai_team_sync.abandoned_release import (  # noqa: E402
+    KEEP_LABEL, RELEASE_LABEL, keep_ruling, release_question_key, release_ruling)
 
 
 def _release_question(target: dict, reason: str) -> str:
@@ -288,7 +289,7 @@ def _release_question(target: dict, reason: str) -> str:
 
 async def _release_abandoned(client, oq, own: str, arguments: dict) -> str:
     target_id = str(arguments.get("target_session_id") or "")
-    question_key = f"release-abandoned-{target_id}"
+    question_key = release_question_key(target_id)
     r = await client.get(f"{SERVER_URL}/api/sessions/{target_id}")
     if r.status_code != 200:
         return f"❌ No session {target_id} (HTTP {r.status_code})."
@@ -303,10 +304,8 @@ async def _release_abandoned(client, oq, own: str, arguments: dict) -> str:
         ask = {"tower_task_id": ticket, "question_key": question_key,
                "question": _release_question(target, str(arguments.get("reason") or "")),
                "options": [
-                   {"label": RELEASE_LABEL,
-                    "ruling": f"Release ATS session {target_id} as abandoned: complete it "
-                              "permanently and free its locks and ticket ownership."},
-                   {"label": "Keep", "ruling": f"Leave ATS session {target_id} as it is."}],
+                   {"label": RELEASE_LABEL, "ruling": release_ruling(target_id)},
+                   {"label": KEEP_LABEL, "ruling": keep_ruling(target_id)}],
                "context": {"project": "ATS coordination",
                            "detail": f"ticket #{ticket}; requested by session {own}"},
                "moments_blocked": 10 if target.get("ticket_role") == "owner" else 0}

@@ -177,7 +177,14 @@ async def auto_complete_stale_sessions(db: AsyncSession) -> int:
             (sess.started_at, last_lock, last_commit, last_decision, sess.last_heartbeat) if t)
         if sess.status == "paused":
             # #3844: a pause is deliberate, so the windows above never apply.
-            # Only silence past paused_abandonment_days reads as abandoned.
+            # Only silence past paused_abandonment_days reads as abandoned, and
+            # the pause itself is activity (Codex probe bc2b549a A4). An
+            # identity-bound session is never completed automatically: a
+            # heartbeat cannot bring it back, so the operator decides.
+            if getattr(sess, "bound_worker", ""):
+                return False, last_activity
+            if sess.paused_at is not None:
+                last_activity = max(last_activity, _aware(sess.paused_at))
             return last_activity < paused_cutoff, last_activity
         cutoff = fast_cutoff if sess.last_heartbeat is not None else slow_cutoff
         if await _short_window_child(sess):

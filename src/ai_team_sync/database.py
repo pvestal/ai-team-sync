@@ -49,6 +49,7 @@ _COLUMN_MIGRATIONS = [
     ("sessions", "parent_session_id", "VARCHAR(36)"),
     # #3844: abandoned-session release record (JSON, '' = never released).
     ("sessions", "released_as_abandoned", "TEXT DEFAULT ''"),
+    ("sessions", "paused_at", "TIMESTAMP"),
     ("scope_locks", "authority_bearing", "BOOLEAN DEFAULT 0"),
     # What the reaper took, so resurrection can give it back (#2760). Historical
     # rows backfill to '', which reads correctly as "nothing was journalled" —

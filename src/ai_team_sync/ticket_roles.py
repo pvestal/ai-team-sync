@@ -166,7 +166,12 @@ async def yield_ownership_if_taken(db: AsyncSession, session: Session) -> bool:
     """
     if session.ticket_role != OWNER:
         return False
-    if (not (getattr(session, "released_as_abandoned", "") or "")
+    # Read from the database, not from the caller's object: a heartbeat that
+    # loaded this row before an abandonment release would otherwise decide on
+    # a stale copy (Codex probe bc2b549a A5). Callers hold the writer guard.
+    released = (await db.execute(
+        select(Session.released_as_abandoned).where(Session.id == session.id))).scalar_one_or_none()
+    if (not (released or "")
             and await live_owner(db, session.ticket_id, session.creator_uid,
                                  exclude_id=session.id) is None):
         return False

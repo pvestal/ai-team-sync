@@ -21,6 +21,8 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import select
 
+from ai_team_sync import ticket_roles
+from ai_team_sync.abandoned_release import release_ruling
 from ai_team_sync.background_tasks import auto_complete_stale_sessions
 from ai_team_sync.config import settings
 from ai_team_sync.mcp import server as mcp_server
@@ -58,6 +60,8 @@ async def _age(db_session, sid, *, days=0.0, minutes=0.0, heartbeat=True):
     row = await db_session.get(Session, sid)
     row.started_at = then
     row.last_heartbeat = then if heartbeat else None
+    if row.paused_at is not None:
+        row.paused_at = then
     for lock in (await db_session.execute(
             select(ScopeLock).where(ScopeLock.session_id == sid))).scalars():
         lock.created_at = then
@@ -149,7 +153,8 @@ def _ruling(target_id, **over):
     ruling = {"ok": True, "question_id": QID, "answered": True, "tower_task_id": TICKET,
               "question_key": f"release-abandoned-{target_id}",
               "question": f"An ATS paused owner looks abandoned ... (session {target_id})",
-              "answer": "Release", "ruling": "release it", "answered_at": "2026-12-02T20:00:00+00:00",
+              "answer": "Release", "ruling": release_ruling(target_id),
+              "answered_at": "2026-12-02T20:00:00+00:00",
               "decision_id": "dec-3844", "delivered": False}
     ruling.update(over)
     return ruling
@@ -202,6 +207,7 @@ async def test_the_operators_release_completes_the_session_for_good(client, db_s
 @pytest.mark.parametrize("change,why", [
     ({"answered": False}, "has not answered"),
     ({"answer": "Keep"}, "not 'Release'"),
+    ({"ruling": "Keep it: nothing is released."}, "did not carry the release meaning"),
     ({"question_key": "release-abandoned-someone-else"}, "is not the release question"),
     ({"question": "release something"}, "does not name session"),
     ({"tower_task_id": 9999}, "recorded on ticket #9999"),
@@ -270,3 +276,52 @@ def test_the_question_names_the_session_and_fits_echo():
     text = mcp_server._release_question(target, "process gone since 11-16 " * 40)
     assert len(text) <= 700 and text.endswith("(session c4d2bc5c-d423-4d78-8697-7baff6e085f8)")
     assert "ticket #3519 cannot get a new owner" in text and "silent 16 day(s)" in text
+
+
+# ---- Codex probe bc2b549a (run stopped by the provider before its verdict) ------------
+
+async def test_a_fresh_pause_counts_as_activity(client, db_session):
+    """A4: a session whose other activity is 31 days old pauses now; it is not swept."""
+    owner, tok = await _new(client, "claude-code:longrun", role="owner")
+    await _age(db_session, owner["id"], days=settings.paused_abandonment_days + 1, heartbeat=False)
+    assert (await client.patch(f"/api/sessions/{owner['id']}", json={"status": "paused"},
+                               headers=auth(tok))).status_code == 200
+    assert (await _row(db_session, owner["id"])).paused_at is not None
+    assert await auto_complete_stale_sessions(db_session) == 0
+    assert (await _row(db_session, owner["id"])).status == "paused"
+
+
+async def test_an_identity_bound_pause_is_never_swept_automatically(client, db_session):
+    """A4: a bound session cannot be resurrected, so only the operator may release it."""
+    sid, _ = await _paused_owner(client, db_session, settings.paused_abandonment_days + 1)
+    row = await db_session.get(Session, sid)
+    row.bound_worker = "fixture-worker"
+    await db_session.commit()
+    assert await auto_complete_stale_sessions(db_session) == 0
+    assert (await _row(db_session, sid)).status == "paused"
+
+
+async def test_the_ownership_check_reads_the_release_from_the_database(client, db_session):
+    """A5: a heartbeat holding a copy read before the release must still demote."""
+    owner, _ = await _new(client, "claude-code:beca25b1", role="owner")
+    stale = await db_session.get(Session, owner["id"])
+    db_session.expunge(stale)                       # the heartbeat's earlier copy
+    row = await db_session.get(Session, owner["id"])
+    row.released_as_abandoned = json.dumps({"kind": "paused_silence"})
+    await db_session.commit()
+    assert stale.released_as_abandoned in ("", None)  # the copy predates the release
+    assert await ticket_roles.yield_ownership_if_taken(db_session, stale) is True
+    assert stale.ticket_role == "reviewer"
+
+
+async def test_a_reaped_session_reopened_into_pause_counts_the_pause(client, db_session):
+    """A5's setup: a 31-day-old session is reaped, reopened by PATCH straight into
+    paused, and swept again; the reopening pause must count as activity."""
+    owner, tok = await _new(client, "claude-code:back", role="owner")
+    await _age(db_session, owner["id"], days=settings.paused_abandonment_days + 1, heartbeat=False)
+    assert await auto_complete_stale_sessions(db_session) == 1      # the 4 h rule
+    reopened = await client.patch(f"/api/sessions/{owner['id']}", json={"status": "paused"},
+                                  headers=auth(tok))
+    assert reopened.status_code == 200 and reopened.json()["status"] == "paused", reopened.text
+    assert (await _row(db_session, owner["id"])).paused_at is not None
+    assert await auto_complete_stale_sessions(db_session) == 0

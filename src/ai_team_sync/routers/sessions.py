@@ -1860,6 +1860,11 @@ async def update_session(session_id: str, body: SessionUpdate, request: Request,
                                 f"was applied. Retry against the current state."),
                     "session_id": session.id, "status": session.status})
         if body.status is not None and not already_completed:
+            if body.status == "paused" and session.status != "paused":
+                # #3844: pausing is the holder acting -- including a reaped session
+                # reopened straight into paused. The time counts as activity for the
+                # paused-abandonment rule (Codex probe bc2b549a A4/A5).
+                session.paused_at = datetime.now(timezone.utc)
             if body.status == "completed":
                 # The OWNER is speaking, so the reaper's guess stops being the live
                 # account of this session — and its journal stops being replayable
@@ -1999,13 +2004,11 @@ async def complete_session_alias(
 # to the ticket, and emitted as a completion event.
 # ---------------------------------------------------------------------------
 
-RELEASE_LABEL = "Release"
+from ai_team_sync.abandoned_release import (RELEASE_LABEL, release_question_key,
+                                            release_ruling)
+
 _QID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _DELIVERY_TOKEN_RE = re.compile(r"^[0-9a-f]{48,128}$")
-
-
-def release_question_key(session_id: str) -> str:
-    return f"release-abandoned-{session_id}"
 
 
 class AbandonedReleaseRequest(BaseModel):
@@ -2059,6 +2062,10 @@ def release_ruling_problem(ruling: dict, target: Session, question_id: str) -> s
                 f"#{target.ticket_id}, the ticket this session works")
     if ruling.get("answer") != RELEASE_LABEL:
         return f"the operator answered {ruling.get('answer')!r}, not {RELEASE_LABEL!r}"
+    if ruling.get("ruling") != release_ruling(target.id):
+        # The label alone is not the meaning he read (Codex probe bc2b549a A1).
+        return ("the option he tapped did not carry the release meaning for this session "
+                f"({str(ruling.get('ruling') or '')[:120]!r})")
     if not ruling.get("decision_id"):
         return "the ruling carries no decision id"
     return None
