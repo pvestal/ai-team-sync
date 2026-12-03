@@ -255,3 +255,81 @@ def test_confirmed_completion_is_no_problem(monkeypatch):
     _cli_harness(monkeypatch, _ats(calls))
     assert cli._finalize_child("http://localhost:8400", "child-3843", "child-capability",
                                "s") is None
+
+
+# ---- confirmation 45dcfbde (C3, Q2, Q3, Q4), fixed without a further round ----------------
+
+def test_ctrl_c_during_the_final_patch_still_finalizes_the_child(monkeypatch, tmp_path):
+    """C3: 'attempted' was set before the PATCH, so a Ctrl-C mid-request left the
+    child active and the exit guard silent."""
+    from ai_team_sync import launch_spec
+    calls, state = [], {"patches": 0}
+    base = _ats(calls)
+
+    def handler(request):
+        if request.method == "PATCH":
+            state["patches"] += 1
+            if state["patches"] == 1:
+                calls.append(("PATCH", request.url.path, dict(request.headers),
+                              json.loads(request.content)))
+                raise KeyboardInterrupt
+        return base(request)
+    cli = _cli_harness(monkeypatch, handler)
+    monkeypatch.setenv("ATS_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(launch_spec, "build_launch", lambda *a, **k: type(
+        "L", (), {"argv": ["true"], "resolved_binary": "/usr/bin/codex",
+                  "cwd": None, "stdin": None})())
+    CliRunner().invoke(cli.cli, ARGS)
+    patches = _patches(calls)
+    assert len(patches) == 2, calls          # interrupted attempt, then the guard's
+    assert all(p[3]["status"] == "completed" for p in patches)
+
+
+async def test_an_identity_bound_child_keeps_the_long_window(client, db_session):
+    """Q2: a bound session cannot be resurrected by a heartbeat, so a 20-min reap
+    of a still-running bound worker could not be undone."""
+    parent = await _parent(client)
+    delegation, child, _ = await _delegation_with_child(client, parent)
+    row = await db_session.get(Session, child)
+    row.bound_worker = "codex-bound"
+    await db_session.commit()
+    assert (await _close(client, delegation, parent)).status_code == 200
+    await _age(db_session, child, PAST_WINDOW)
+    assert await auto_complete_stale_sessions(db_session) == 0
+    assert (await client.get(f"/api/sessions/{child}")).json()["status"] == "active"
+
+
+async def test_a_short_window_reap_states_the_window_that_applied(client, db_session):
+    """Q3: a 25-min reap was recorded as 'inactive >4h'."""
+    parent = await _parent(client)
+    delegation, child, _ = await _delegation_with_child(client, parent)
+    assert (await _close(client, delegation, parent)).status_code == 200
+    await _age(db_session, child, PAST_WINDOW)
+    assert await auto_complete_stale_sessions(db_session) == 1
+    db_session.expire_all()
+    summary = (await db_session.get(Session, child)).summary
+    assert "delegation over" in summary and "4h" not in summary, summary
+
+
+@pytest.mark.parametrize("failure", ["timeout", "refused"])
+def test_a_failed_child_creation_rejects_its_delegation(monkeypatch, failure):
+    """Q4: a create reply lost after commit (or a refusal) left the delegation open,
+    so the reaper's short window waited for the lease."""
+    calls = []
+    base = _ats(calls)
+
+    def handler(request):
+        if request.method == "POST" and request.url.path == "/api/sessions":
+            calls.append(("POST", request.url.path, dict(request.headers),
+                          json.loads(request.content)))
+            if failure == "timeout":
+                raise httpx.ReadTimeout("reply lost", request=request)
+            return httpx.Response(409, json={"detail": "scope_conflict"})
+        return base(request)
+    cli = _cli_harness(monkeypatch, handler)
+    result = CliRunner().invoke(cli.cli, ARGS)
+    assert result.exit_code == 2, result.output
+    closes = [c for c in calls if c[1] == "/api/delegations/d-3843/close"]
+    assert len(closes) == 1 and closes[0][3]["state"] == "rejected"
+    assert closes[0][3]["actor_session_id"] == "p-3843"
+    assert not _patches(calls)

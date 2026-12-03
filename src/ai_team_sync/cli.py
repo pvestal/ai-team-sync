@@ -51,6 +51,19 @@ def _finalize_child(server: str, child_id: str, token: str, summary: str) -> str
     return None if status == "completed" else f"session still {status!r}"
 
 
+def _reject_delegation(server: str, delegation_id: str, parent_session: str,
+                       verdict: str) -> bool:
+    """Close a delegation as rejected by its parent; True when ATS confirmed (#3843)."""
+    try:
+        with httpx.Client(timeout=30) as c:
+            r = c.post(f"{server}/api/delegations/{delegation_id}/close",
+                       json={"state": "rejected", "verdict": verdict,
+                             "actor_session_id": parent_session})
+    except httpx.HTTPError:
+        return False
+    return r.status_code == 200
+
+
 def _load_team_config() -> dict:
     """Load .ai-team-sync.toml from repo root if it exists."""
     from ai_team_sync.config import load_team_config
@@ -845,16 +858,28 @@ def delegate(parent_task, parent_session, worker, mode, scope, repo, objective,
         # therefore can leave no live session and no lock behind.
         child_id, child_approval_token = None, ""
         if not dry_run:
-            child = c.post(f"{server}/api/sessions", json={
-                "developer": _get_developer(), "agent": f"{worker}:delegate",
-                # A READ_ONLY/VERIFY child claims nothing; the server refuses it anyway.
-                "scope": list(scope) if mode == "IMPLEMENT" else [],
-                "description": f"delegated {mode} for task {parent_task or '-'}: {objective}",
-                "repo_root": repo, "delegation_id": d["id"],
-                # #3841: the branch the child works on, read from its own repo.
-                "branch": _repo_branch(repo or ""),
-            })
+            try:
+                child = c.post(f"{server}/api/sessions", json={
+                    "developer": _get_developer(), "agent": f"{worker}:delegate",
+                    # A READ_ONLY/VERIFY child claims nothing; the server refuses it anyway.
+                    "scope": list(scope) if mode == "IMPLEMENT" else [],
+                    "description": f"delegated {mode} for task {parent_task or '-'}: {objective}",
+                    "repo_root": repo, "delegation_id": d["id"],
+                    # #3841: the branch the child works on, read from its own repo.
+                    "branch": _repo_branch(repo or ""),
+                })
+            except httpx.HTTPError as exc:
+                # The child may have been committed with its reply lost (Codex
+                # 45dcfbde Q4). Reject the delegation so the reaper's short
+                # window applies to whatever exists, instead of the lease.
+                _reject_delegation(server, d["id"], parent_session,
+                                   f"child creation failed: {type(exc).__name__}")
+                click.echo(f"child session not confirmed ({type(exc).__name__}); "
+                           f"delegation {d['id']} rejected.", err=True)
+                sys.exit(2)
             if child.status_code >= 400:
+                _reject_delegation(server, d["id"], parent_session,
+                                   f"child creation refused: HTTP {child.status_code}")
                 click.echo(f"child session refused: {child.text}", err=True)
                 sys.exit(2)
             child_id = child.json()["id"]
@@ -1044,9 +1069,11 @@ def delegate(parent_task, parent_session, worker, mode, scope, repo, objective,
                 effective_verdict = ret.json().get("effective_verdict")
         except Exception as exc:  # noqa: BLE001
             return_state = f"return_error: {type(exc).__name__}"
-        child_state["attempted"] = True
         problem = _finalize_child(server, child_id, child_approval_token,
                                   f"delegated {mode}: {objective[:120]}")
+        # Set only once the attempt returned (Codex 45dcfbde C3): a Ctrl-C while
+        # the PATCH is in flight leaves this False, so the exit guard tries once.
+        child_state["attempted"] = True
         if problem:
             # Loud, because an unfinalized child IS the orphan condition and must
             # not be discoverable only by reading the board later.

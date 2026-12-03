@@ -175,9 +175,17 @@ async def auto_complete_stale_sessions(db: AsyncSession) -> int:
             _aware(t) for t in
             (sess.started_at, last_lock, last_commit, last_decision, sess.last_heartbeat) if t)
         cutoff = fast_cutoff if sess.last_heartbeat is not None else slow_cutoff
-        if sess.last_heartbeat is None and await _delegation_over(sess):
+        if await _short_window_child(sess):
             cutoff = fast_cutoff
         return last_activity < cutoff, last_activity
+
+    async def _short_window_child(sess) -> bool:
+        """Never heartbeated, delegation over, and resurrectable. An
+        identity-bound session cannot be resurrected by a heartbeat (its
+        authority ends at completion), so it keeps the 4 h window: a reap
+        there could not be undone if the worker was alive (Codex 45dcfbde Q2)."""
+        return (sess.last_heartbeat is None and not getattr(sess, "bound_worker", "")
+                and await _delegation_over(sess))
 
     async def _delegation_over(sess) -> bool:
         """#3843: a delegated child that never heartbeated, whose delegation its
@@ -326,9 +334,14 @@ async def auto_complete_stale_sessions(db: AsyncSession) -> int:
             # later heartbeat on a reaper-completed session is proof this
             # decision was wrong and resurrects it; the same heartbeat on an
             # operator-completed session must not.
-            reason = (f"silent >{settings.session_heartbeat_timeout_minutes}m (heartbeat lost)"
-                      if heartbeated else
-                      f"inactive >{settings.session_inactivity_hours}h")
+            if heartbeated:
+                reason = f"silent >{settings.session_heartbeat_timeout_minutes}m (heartbeat lost)"
+            elif await _short_window_child(sess):
+                # #3843 (Codex 45dcfbde Q3): say the window that actually applied.
+                reason = (f"delegated child never heartbeated, delegation over, "
+                          f"inactive >{settings.session_heartbeat_timeout_minutes}m")
+            else:
+                reason = f"inactive >{settings.session_inactivity_hours}h"
             note = f"[auto-completed: {reason}]"
             # A COUNT, never the names (#2810): a filename is arbitrary text,
             # and one containing ']' ended the marker early and grafted the rest
