@@ -39,6 +39,12 @@ class CallerContext:
     agent_label: str
     source: str
     host_session_id: str = ""
+    # The detected agent this context was created for, kept verbatim (#3800).
+    # It cannot be recovered from agent_label: a delegated child's label is
+    # its bare base ("codex:delegate", session_pointer.agent_label), and
+    # cutting that at the first colon gave "codex", so every request after a
+    # delegated child's first was refused as an identity change.
+    base_agent: str = ""
     default_session_id: str | None = None
     tokens: dict[str, str] = field(default_factory=dict)
     states: dict[str, str] = field(default_factory=dict)
@@ -181,7 +187,8 @@ def _new_context(base_agent: str, lifecycle_id: str, source: str,
         label = base if base == "unknown" else f"{base}:{nonce[:8]}"
         key = f"{base}:transport:{nonce}"
     return CallerContext(key=key, client_id=client_id, agent_label=label,
-                         source=source, host_session_id=host_session_id)
+                         source=source, host_session_id=host_session_id,
+                         base_agent=base)
 
 
 def _bucket_for_transport(transport_session: Any) -> dict[str, CallerContext]:
@@ -276,8 +283,8 @@ def context_for_request(server: Any, base_agent: str) -> CallerContext:
     bucket_key = lifecycle_id or "<transport>"
     existing = bucket.get(bucket_key)
     if existing is not None:
-        expected_base = existing.agent_label.split(":", 1)[0]
-        if expected_base != (base_agent or "unknown").strip():
+        expected_base = existing.base_agent
+        if expected_base != ((base_agent or "unknown").strip() or "unknown"):
             raise CallerContextError(
                 f"MCP caller identity changed from {expected_base!r} to "
                 f"{base_agent!r} on one client context; refusing the request"
