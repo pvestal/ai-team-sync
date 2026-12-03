@@ -142,6 +142,11 @@ engine = create_async_engine(
 async_session = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
 
+# #3844: see init_db.
+PAUSED_AT_BACKFILL_SQL = ("UPDATE sessions SET paused_at = CURRENT_TIMESTAMP "
+                          "WHERE status = 'paused' AND paused_at IS NULL")
+
+
 async def get_db():
     """FastAPI dependency that yields an async database session."""
     async with async_session() as session:
@@ -160,6 +165,11 @@ async def init_db():
                     await conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {coldef}"))
             except Exception:
                 pass  # column already exists (or DB doesn't support it) — harmless
+        # #3844 (Codex a7fc47f5 B4): a session paused before paused_at existed has
+        # no recorded pause time. Its pause may be recent, so its 30-day clock
+        # starts at the upgrade instead of reading its older activity. Only NULL
+        # rows of currently paused sessions; every later pause records its time.
+        await conn.execute(text(PAUSED_AT_BACKFILL_SQL))
         # Classify historical rows only once. A direct send could not predate
         # its recipient session; a deferred ticket claim always does. If the
         # recipient row is gone, keep the row as legacy instead of guessing.

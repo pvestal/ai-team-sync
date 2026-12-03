@@ -8,6 +8,13 @@ release anything).
 from __future__ import annotations
 
 RELEASE_LABEL = "Release"
+# Activity this recent always refuses an operator release, whatever the
+# configured heartbeat window (Codex a7fc47f5 B2).
+MIN_IDLE_MINUTES = 20
+# A session with no ticket is released only on a ruling recorded on this ticket
+# (#3844, the abandoned-session release ticket), never on one the requester
+# picks (Codex a7fc47f5 B1).
+TICKETLESS_RELEASE_TICKET = 3844
 KEEP_LABEL = "Keep"
 
 

@@ -325,3 +325,68 @@ async def test_a_reaped_session_reopened_into_pause_counts_the_pause(client, db_
     assert reopened.status_code == 200 and reopened.json()["status"] == "paused", reopened.text
     assert (await _row(db_session, owner["id"])).paused_at is not None
     assert await auto_complete_stale_sessions(db_session) == 0
+
+
+
+# ---- review a7fc47f5 (round 1): B1-B4 ------------------------------------------------
+
+async def test_a_ticketless_session_is_released_only_on_the_release_ticket(client, db_session, echo):
+    """B1: a ruling on an unrelated ticket must not release a ticketless session."""
+    made = await client.post("/api/sessions", json={
+        "developer": "pvestal", "agent": "claude-code:loose", "scope": [], "repo_root": ROOT,
+        "description": "no ticket"})
+    loose = made.json()["id"]
+    await _age(db_session, loose, days=2)
+    requester, req_tok = await _new(client, "claude-code:asker", role="reviewer")
+    echo.ruling = _ruling(loose, tower_task_id=9999)
+    refused = await _release(client, loose, requester["id"], req_tok)
+    assert refused.status_code == 403 and "#3844, the abandoned-session release ticket" in refused.text
+    echo.ruling = _ruling(loose, tower_task_id=3844)
+    assert (await _release(client, loose, requester["id"], req_tok)).status_code == 200
+
+
+async def test_twenty_minutes_of_quiet_are_required_whatever_the_heartbeat_window(
+        client, db_session, echo, monkeypatch):
+    """B2: a 10-minute heartbeat window must not shorten the release floor."""
+    monkeypatch.setattr(settings, "session_heartbeat_timeout_minutes", 10)
+    owner, _ = await _new(client, "claude-code:quiet15", role="owner")
+    await _age(db_session, owner["id"], minutes=15)
+    requester, req_tok = await _new(client, "claude-code:asker", role="reviewer")
+    echo.ruling = _ruling(owner["id"])
+    refused = await _release(client, owner["id"], requester["id"], req_tok)
+    assert refused.status_code == 409 and refused.json()["detail"]["error"] == "session_live"
+    assert "20-min" in refused.text and echo.calls == []
+
+
+async def test_a_released_identity_bound_session_names_the_ruling_when_refused(
+        client, db_session, echo):
+    """B3: the bound-session refusals came first and said nothing of the release."""
+    owner, owner_tok = await _new(client, "claude-code:bound", role="owner")
+    row = await db_session.get(Session, owner["id"])
+    row.bound_worker = "fixture-worker"
+    await db_session.commit()
+    await _age(db_session, owner["id"], days=2)
+    requester, req_tok = await _new(client, "claude-code:asker", role="reviewer")
+    echo.ruling = _ruling(owner["id"])
+    assert (await _release(client, owner["id"], requester["id"], req_tok)).status_code == 200
+    beat = await client.post(f"/api/sessions/{owner['id']}/heartbeat")
+    assert beat.status_code == 409 and "operator ruling dec-3844" in beat.text
+    reopen = await client.patch(f"/api/sessions/{owner['id']}", json={"status": "active"},
+                                headers=auth(owner_tok))
+    assert reopen.status_code == 409 and "operator ruling dec-3844" in reopen.text
+
+
+async def test_a_pause_from_before_the_upgrade_starts_its_clock_at_the_upgrade(
+        client, db_session):
+    """B4: a legacy paused row has no pause time; the upgrade backfill gives it one."""
+    from sqlalchemy import text
+    from ai_team_sync.database import PAUSED_AT_BACKFILL_SQL
+    sid, _ = await _paused_owner(client, db_session, settings.paused_abandonment_days + 1)
+    row = await db_session.get(Session, sid)
+    row.paused_at = None                       # as every pause before this release
+    await db_session.commit()
+    await db_session.execute(text(PAUSED_AT_BACKFILL_SQL))
+    await db_session.commit()
+    assert (await _row(db_session, sid)).paused_at is not None
+    assert await auto_complete_stale_sessions(db_session) == 0
+    assert (await _row(db_session, sid)).status == "paused"

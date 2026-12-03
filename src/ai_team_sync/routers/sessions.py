@@ -1633,9 +1633,12 @@ def _refuse_foreign_change(request: Request, session: Session, body: SessionUpda
     if not getattr(session, "bound_worker", ""):
         return
     if session.status == "completed" and body.status not in (None, "completed"):
+        released = _operator_release_record(session)
         raise HTTPException(409, detail={
             "error": "bound_session_terminal",
-            "message": "an identity-bound session's authority ended with it; start a new session"})
+            "message": (_terminal_message(session, "it is terminal") if released
+                        else "an identity-bound session's authority ended with it; "
+                             "start a new session")})
     if body.repo_root is not None and canonical_root(body.repo_root) != (session.repo_root or ""):
         raise HTTPException(409, detail={
             "error": "bound_session_anchor_fixed",
@@ -1685,13 +1688,18 @@ async def _resolve_parent(db: AsyncSession, request: Request, body: SessionCreat
     return parent.id
 
 
-def _terminal_message(session: Session, what: str) -> str:
-    """Why a completed, non-reaped session cannot come back."""
+def _operator_release_record(session: Session) -> dict | None:
     try:
         record = json.loads(getattr(session, "released_as_abandoned", "") or "{}")
     except ValueError:
-        record = {}
-    if isinstance(record, dict) and record.get("kind") == "operator":
+        return None
+    return record if isinstance(record, dict) and record.get("kind") == "operator" else None
+
+
+def _terminal_message(session: Session, what: str) -> str:
+    """Why a completed, non-reaped session cannot come back."""
+    record = _operator_release_record(session) or {}
+    if record:
         return (f"Session was released as abandoned by operator ruling "
                 f"{record.get('decision_id')}; {what}. Its authority ended with the release: "
                 "start a new session.")
@@ -2004,8 +2012,9 @@ async def complete_session_alias(
 # to the ticket, and emitted as a completion event.
 # ---------------------------------------------------------------------------
 
-from ai_team_sync.abandoned_release import (RELEASE_LABEL, release_question_key,
-                                            release_ruling)
+from ai_team_sync.abandoned_release import (MIN_IDLE_MINUTES, RELEASE_LABEL,
+                                            TICKETLESS_RELEASE_TICKET,
+                                            release_question_key, release_ruling)
 
 _QID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _DELIVERY_TOKEN_RE = re.compile(r"^[0-9a-f]{48,128}$")
@@ -2057,9 +2066,13 @@ def release_ruling_problem(ruling: dict, target: Session, question_id: str) -> s
                 f"(its key must be {release_question_key(target.id)})")
     if target.id not in str(ruling.get("question") or ""):
         return f"the question the operator answered does not name session {target.id}"
-    if target.ticket_id is not None and ruling.get("tower_task_id") != target.ticket_id:
+    expected_ticket = (target.ticket_id if target.ticket_id is not None
+                       else TICKETLESS_RELEASE_TICKET)
+    if ruling.get("tower_task_id") != expected_ticket:
+        where = ("the ticket this session works" if target.ticket_id is not None
+                 else "the abandoned-session release ticket (the session has none)")
         return (f"the ruling was recorded on ticket #{ruling.get('tower_task_id')}, not on "
-                f"#{target.ticket_id}, the ticket this session works")
+                f"#{expected_ticket}, {where}")
     if ruling.get("answer") != RELEASE_LABEL:
         return f"the operator answered {ruling.get('answer')!r}, not {RELEASE_LABEL!r}"
     if ruling.get("ruling") != release_ruling(target.id):
@@ -2103,13 +2116,14 @@ def _releasable_or_refuse(target: Session) -> float:
                        "session can be released as abandoned",
             "session_id": target.id, "status": target.status})
     idle = _idle_seconds(target)
-    window = settings.session_heartbeat_timeout_minutes * 60
+    floor = max(settings.session_heartbeat_timeout_minutes, MIN_IDLE_MINUTES)
+    window = floor * 60
     if idle is None or idle <= window:
         raise HTTPException(409, {
             "error": "session_live",
             "message": (f"session {target.id} showed activity "
                         f"{'just now' if idle is None else f'{int(idle // 60)} min ago'}, inside "
-                        f"the {settings.session_heartbeat_timeout_minutes}-min heartbeat window; "
+                        f"the {floor}-min activity window; "
                         "a live session is never released as abandoned"),
             "session_id": target.id})
     return idle
@@ -2285,11 +2299,10 @@ async def _heartbeat_attempt(session_id: str, request: Request,
         # An identity-bound session never comes back: its grants must not
         # outlive it, whoever completed it and whoever is pinging (#2741).
         if getattr(session, "bound_worker", ""):
-            raise HTTPException(
-                409,
-                "Identity-bound session is completed; its authority ended with it. "
-                "Start a new session.",
-            )
+            raise HTTPException(409, _terminal_message(session, "heartbeat refused")
+                                if _operator_release_record(session) else
+                                "Identity-bound session is completed; its authority ended with it. "
+                                "Start a new session.")
         if not getattr(session, "auto_completed", False):
             raise HTTPException(409, _terminal_message(session, "heartbeat refused"))
         # THE CLAIM IS TAKEN HERE, by the handler that owns the transaction, and

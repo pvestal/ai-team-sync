@@ -263,7 +263,8 @@ _IN_PROCESS_TARGETING_TOOLS = frozenset({
 
 
 from ai_team_sync.abandoned_release import (  # noqa: E402
-    KEEP_LABEL, RELEASE_LABEL, keep_ruling, release_question_key, release_ruling)
+    KEEP_LABEL, RELEASE_LABEL, TICKETLESS_RELEASE_TICKET, keep_ruling, release_question_key,
+    release_ruling)
 
 
 def _release_question(target: dict, reason: str) -> str:
@@ -298,9 +299,9 @@ async def _release_abandoned(client, oq, own: str, arguments: dict) -> str:
     if not qid:
         if target.get("status") not in ("active", "paused"):
             return f"❌ Session {target_id} is {target.get('status')}; nothing to release."
-        ticket = target.get("ticket_id") or arguments.get("tower_task_id")
-        if not ticket:
-            return "❌ This session has no ticket: pass tower_task_id, the ticket to record his ruling on."
+        # A ticketless session's release is recorded on the abandoned-session
+        # release ticket; the server accepts no other (Codex a7fc47f5 B1).
+        ticket = target.get("ticket_id") or TICKETLESS_RELEASE_TICKET
         ask = {"tower_task_id": ticket, "question_key": question_key,
                "question": _release_question(target, str(arguments.get("reason") or "")),
                "options": [
@@ -761,8 +762,6 @@ async def list_tools() -> list[Tool]:
                                       "description": "The abandoned session to release."},
                 "question_id": {"type": "string",
                                 "description": "Step 2: the question id step 1 returned."},
-                "tower_task_id": {"type": "integer", "minimum": 1,
-                                  "description": "Only for a target with no ticket: the ticket to record the ruling on."},
                 "reason": {"type": "string", "maxLength": 300,
                            "description": "Step 1: why you believe it is abandoned (shown to the operator)."},
                 "session_id": _OWN_SESSION_SCHEMA,
