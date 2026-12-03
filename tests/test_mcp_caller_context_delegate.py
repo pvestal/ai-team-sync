@@ -137,7 +137,8 @@ def test_non_delegated_colon_label_keeps_its_context():
     assert cc.context_for_request(_server(meta), "ollama:qwen2.5-coder") is first
 
 
-@pytest.mark.parametrize("second", ["ollama", "ollama:other-model", "codex"])
+@pytest.mark.parametrize("second", ["ollama", "ollama:other-model", "codex",
+                                    "ollama:qwen2.5-coder:x", "Ollama:qwen2.5-coder"])
 def test_non_delegated_colon_label_change_is_refused(second):
     meta = {"threadId": THREAD, "sessionId": HOST}
     cc.context_for_request(_server(meta), "ollama:qwen2.5-coder")
