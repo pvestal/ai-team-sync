@@ -1,0 +1,272 @@
+"""#3844: an abandoned session can be released, without touching deliberate work.
+
+2026-12-02: #3519's owner c4d2bc5c was paused, silent since 11-16, its process
+gone and its capability held by nobody. The reaper never reaps a paused session
+and every status change needs the session's own capability, so the ticket could
+never get a new owner. Operator ruling 2026-12-02:
+
+- controlled operator-authorized release of an explicitly abandoned session
+  (POST /api/sessions/{id}/release-abandoned, on his recorded Telegram tap);
+- supplemented by conservative automatic cleanup of long-abandoned PAUSED
+  sessions (settings.paused_abandonment_days, through the reaper's own path);
+- deliberate pauses, historical evidence and live work are preserved;
+- an abandoned session never reclaims ticket ownership by sending a heartbeat.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from sqlalchemy import select
+
+from ai_team_sync.background_tasks import auto_complete_stale_sessions
+from ai_team_sync.config import settings
+from ai_team_sync.mcp import server as mcp_server
+from ai_team_sync.models import ScopeLock, Session
+from ai_team_sync.routers import sessions as sessions_router
+
+TICKET = 3844
+ROOT = "/srv/repo-3844"
+QID = "0f1e2d3c-4b5a-4987-8a6b-5c4d3e2f1a0b"
+TOKEN = "ab" * 32
+
+
+@pytest.fixture(autouse=True)
+def _no_live_echo(monkeypatch):
+    monkeypatch.setenv("ATS_EMIT_COMPLETION", "0")
+    monkeypatch.setenv("ECHO_BRAIN_URL", "http://127.0.0.1:9")
+
+
+def auth(token):
+    return {"X-ATS-Approval-Token": token}
+
+
+async def _new(client, agent, *, ticket=TICKET, role=None, scope=(), expect=201):
+    made = await client.post("/api/sessions", json={
+        "developer": "pvestal", "agent": agent, "scope": list(scope), "repo_root": ROOT,
+        "description": "work", "ticket_id": ticket, "ticket_role": role})
+    assert made.status_code == expect, made.text
+    if expect != 201:
+        return made.json(), None
+    return made.json(), made.headers["X-ATS-Approval-Token"]
+
+
+async def _age(db_session, sid, *, days=0.0, minutes=0.0, heartbeat=True):
+    then = datetime.now(timezone.utc) - timedelta(days=days, minutes=minutes)
+    row = await db_session.get(Session, sid)
+    row.started_at = then
+    row.last_heartbeat = then if heartbeat else None
+    for lock in (await db_session.execute(
+            select(ScopeLock).where(ScopeLock.session_id == sid))).scalars():
+        lock.created_at = then
+    await db_session.commit()
+
+
+async def _row(db_session, sid):
+    db_session.expire_all()
+    return await db_session.get(Session, sid)
+
+
+async def _paused_owner(client, db_session, days):
+    owner, tok = await _new(client, "claude-code:beca25b1", role="owner")
+    paused = await client.patch(f"/api/sessions/{owner['id']}", json={"status": "paused"},
+                                headers=auth(tok))
+    assert paused.status_code == 200 and paused.json()["status"] == "paused", paused.text
+    await _age(db_session, owner["id"], days=days)
+    return owner["id"], tok
+
+
+# ---- automatic: long-abandoned paused sessions ------------------------------------
+
+async def test_a_paused_owner_silent_past_the_threshold_is_released_reversibly(client, db_session):
+    sid, _ = await _paused_owner(client, db_session, settings.paused_abandonment_days + 1)
+    assert await auto_complete_stale_sessions(db_session) == 1
+    row = await _row(db_session, sid)
+    assert row.status == "completed" and row.auto_completed is True  # reversible, like any reap
+    record = json.loads(row.released_as_abandoned)
+    assert record["kind"] == "paused_silence" and record["ticket_role"] == "owner"
+    assert record["threshold_days"] == settings.paused_abandonment_days
+    assert (f"[auto-completed: paused and silent >{settings.paused_abandonment_days}d, "
+            "released as abandoned]") in row.summary
+    # The ticket can take a new owner.
+    await _new(client, "claude-code:newowner", role="owner")
+
+
+@pytest.mark.parametrize("age", [
+    {"days": settings.paused_abandonment_days - 1},
+    {"hours": settings.session_inactivity_hours + 1},   # past the active-session windows
+])
+async def test_a_deliberate_pause_inside_the_threshold_is_kept(client, db_session, age):
+    owner, tok = await _new(client, "claude-code:pauser", role="owner")
+    assert (await client.patch(f"/api/sessions/{owner['id']}", json={"status": "paused"},
+                               headers=auth(tok))).status_code == 200
+    days = age.get("days", 0) + age.get("hours", 0) / 24
+    await _age(db_session, owner["id"], days=days)
+    assert await auto_complete_stale_sessions(db_session) == 0
+    assert (await _row(db_session, owner["id"])).status == "paused"
+    await _new(client, "claude-code:other", role="owner", expect=409)
+
+
+async def test_a_released_owner_does_not_reclaim_ownership_by_heartbeat(client, db_session):
+    """Nobody has taken the ticket yet, and the heartbeat still does not make it owner."""
+    sid, _ = await _paused_owner(client, db_session, settings.paused_abandonment_days + 1)
+    assert await auto_complete_stale_sessions(db_session) == 1
+    back = await client.post(f"/api/sessions/{sid}/heartbeat")
+    assert back.status_code == 200, back.text
+    assert back.json()["status"] == "active"           # the live holder is not cut off
+    assert back.json()["ticket_role"] == "reviewer"    # it claims no files
+    await _new(client, "claude-code:newowner", role="owner")
+
+
+async def test_a_released_owner_reopened_by_patch_is_not_owner_either(client, db_session):
+    sid, tok = await _paused_owner(client, db_session, settings.paused_abandonment_days + 1)
+    assert await auto_complete_stale_sessions(db_session) == 1
+    reopened = await client.patch(f"/api/sessions/{sid}", json={"status": "active"},
+                                  headers=auth(tok))
+    assert reopened.status_code == 200, reopened.text
+    assert reopened.json()["ticket_role"] != "owner"
+
+
+async def test_a_released_owners_unread_ticket_mail_goes_to_the_next_owner(client, db_session):
+    sid, _ = await _paused_owner(client, db_session, settings.paused_abandonment_days + 1)
+    sender, sender_tok = await _new(client, "codex:sender", role="reviewer")
+    note = (await client.post("/api/messages", json={
+        "sender_session_id": sender["id"], "ticket_id": TICKET, "body": "for the owner"},
+        headers=auth(sender_tok))).json()
+    assert note["recipient_session_id"] == sid      # a paused owner still owns
+    await _age(db_session, sid, days=settings.paused_abandonment_days + 1)
+    assert await auto_complete_stale_sessions(db_session) == 1
+    new, new_tok = await _new(client, "claude-code:newowner", role="owner")
+    inbox = (await client.get(f"/api/sessions/{new['id']}/messages", headers=auth(new_tok))).json()
+    assert note["id"] in {m["id"] for m in inbox}
+
+
+# ---- operator-authorized release ------------------------------------------------
+
+def _ruling(target_id, **over):
+    ruling = {"ok": True, "question_id": QID, "answered": True, "tower_task_id": TICKET,
+              "question_key": f"release-abandoned-{target_id}",
+              "question": f"An ATS paused owner looks abandoned ... (session {target_id})",
+              "answer": "Release", "ruling": "release it", "answered_at": "2026-12-02T20:00:00+00:00",
+              "decision_id": "dec-3844", "delivered": False}
+    ruling.update(over)
+    return ruling
+
+
+@pytest.fixture
+def echo(monkeypatch):
+    calls = []
+
+    class Echo:
+        ruling = None
+
+    async def fake(question_id, token):
+        calls.append((question_id, token))
+        return Echo.ruling
+    monkeypatch.setattr(sessions_router, "operator_release_ruling", fake)
+    Echo.calls = calls
+    return Echo
+
+
+async def _release(client, target, requester, token, qid=QID):
+    return await client.post(f"/api/sessions/{target}/release-abandoned", json={
+        "question_id": qid, "delivery_token": TOKEN, "requested_by_session_id": requester},
+        headers=auth(token))
+
+
+async def test_the_operators_release_completes_the_session_for_good(client, db_session, echo):
+    owner, _ = await _new(client, "claude-code:beca25b1", role="owner", scope=["src/a.py"])
+    await _age(db_session, owner["id"], days=2)
+    requester, req_tok = await _new(client, "claude-code:asker", role="reviewer")
+    echo.ruling = _ruling(owner["id"])
+    done = await _release(client, owner["id"], requester["id"], req_tok)
+    assert done.status_code == 200, done.text
+    assert done.json()["status"] == "completed" and done.json()["lock_count"] == 0
+    assert echo.calls == [(QID, TOKEN)]
+    row = await _row(db_session, owner["id"])
+    assert row.auto_completed is False and row.reaped_locks == ""
+    record = json.loads(row.released_as_abandoned)
+    assert record["kind"] == "operator" and record["decision_id"] == "dec-3844"
+    assert record["question_id"] == QID and record["requested_by_session_id"] == requester["id"]
+    assert [l["pattern"] for l in record["locks_released"]] and record["prior_status"] == "active"
+    assert "[released as abandoned: operator ruling dec-3844]" in row.summary
+    # Terminal: a late heartbeat does not reopen it, and says why.
+    late = await client.post(f"/api/sessions/{owner['id']}/heartbeat")
+    assert late.status_code == 409 and "operator ruling dec-3844" in late.text
+    # The ticket takes a new owner.
+    await _new(client, "claude-code:newowner", role="owner")
+
+
+@pytest.mark.parametrize("change,why", [
+    ({"answered": False}, "has not answered"),
+    ({"answer": "Keep"}, "not 'Release'"),
+    ({"question_key": "release-abandoned-someone-else"}, "is not the release question"),
+    ({"question": "release something"}, "does not name session"),
+    ({"tower_task_id": 9999}, "recorded on ticket #9999"),
+    ({"decision_id": None}, "no decision id"),
+    ({"question_id": "11111111-2222-4333-8444-555555555555"}, "different question"),
+])
+async def test_anything_but_his_release_tap_releases_nothing(client, db_session, echo, change, why):
+    owner, _ = await _new(client, "claude-code:beca25b1", role="owner")
+    await _age(db_session, owner["id"], days=2)
+    requester, req_tok = await _new(client, "claude-code:asker", role="reviewer")
+    echo.ruling = _ruling(owner["id"], **change)
+    refused = await _release(client, owner["id"], requester["id"], req_tok)
+    assert refused.status_code == 403, refused.text
+    assert refused.json()["detail"]["error"] == "no_operator_ruling" and why in refused.text
+    row = await _row(db_session, owner["id"])
+    assert row.status == "active" and not row.released_as_abandoned
+
+
+async def test_a_live_session_is_never_released_and_echo_is_not_asked(client, db_session, echo):
+    owner, _ = await _new(client, "claude-code:busy", role="owner")
+    await _age(db_session, owner["id"], minutes=settings.session_heartbeat_timeout_minutes - 5)
+    requester, req_tok = await _new(client, "claude-code:asker", role="reviewer")
+    echo.ruling = _ruling(owner["id"])
+    refused = await _release(client, owner["id"], requester["id"], req_tok)
+    assert refused.status_code == 409 and refused.json()["detail"]["error"] == "session_live"
+    assert echo.calls == []
+    assert (await _row(db_session, owner["id"])).status == "active"
+
+
+async def test_a_completed_session_is_not_releasable(client, db_session, echo):
+    owner, tok = await _new(client, "claude-code:done", role="owner")
+    assert (await client.patch(f"/api/sessions/{owner['id']}", json={"status": "completed"},
+                               headers=auth(tok))).status_code == 200
+    requester, req_tok = await _new(client, "claude-code:asker", role="reviewer")
+    echo.ruling = _ruling(owner["id"])
+    refused = await _release(client, owner["id"], requester["id"], req_tok)
+    assert refused.status_code == 409 and refused.json()["detail"]["error"] == "not_releasable"
+
+
+async def test_the_requester_must_prove_itself_and_cannot_release_itself(client, db_session, echo):
+    owner, owner_tok = await _new(client, "claude-code:beca25b1", role="owner")
+    await _age(db_session, owner["id"], days=2)
+    requester, _ = await _new(client, "claude-code:asker", role="reviewer")
+    echo.ruling = _ruling(owner["id"])
+    assert (await _release(client, owner["id"], requester["id"], "f" * 64)).status_code == 403
+    assert (await _release(client, owner["id"], owner["id"], owner_tok)).status_code == 422
+    assert echo.calls == []
+    assert (await _row(db_session, owner["id"])).status == "active"
+
+
+async def test_echo_unreachable_fails_closed(client, db_session):
+    """The real ruling reader, against a closed port: nothing is released."""
+    owner, _ = await _new(client, "claude-code:beca25b1", role="owner")
+    await _age(db_session, owner["id"], days=2)
+    requester, req_tok = await _new(client, "claude-code:asker", role="reviewer")
+    refused = await _release(client, owner["id"], requester["id"], req_tok)
+    assert refused.status_code == 503, refused.text
+    assert refused.json()["detail"]["error"] == "operator_ruling_unavailable"
+    assert (await _row(db_session, owner["id"])).status == "active"
+
+
+def test_the_question_names_the_session_and_fits_echo():
+    target = {"id": "c4d2bc5c-d423-4d78-8697-7baff6e085f8", "agent": "claude-code:beca25b1",
+              "status": "paused", "ticket_role": "owner", "ticket_id": 3519,
+              "idle_seconds": 16.7 * 86400, "lock_count": 0}
+    text = mcp_server._release_question(target, "process gone since 11-16 " * 40)
+    assert len(text) <= 700 and text.endswith("(session c4d2bc5c-d423-4d78-8697-7baff6e085f8)")
+    assert "ticket #3519 cannot get a new owner" in text and "silent 16 day(s)" in text

@@ -160,6 +160,7 @@ async def auto_complete_stale_sessions(db: AsyncSession) -> int:
     now = datetime.now(timezone.utc)
     slow_cutoff = now - timedelta(hours=settings.session_inactivity_hours)
     fast_cutoff = now - timedelta(minutes=settings.session_heartbeat_timeout_minutes)
+    paused_cutoff = now - timedelta(days=settings.paused_abandonment_days)
 
     async def judge(sess) -> tuple[bool, datetime]:
         last_lock = await db.scalar(
@@ -174,6 +175,10 @@ async def auto_complete_stale_sessions(db: AsyncSession) -> int:
         last_activity = max(
             _aware(t) for t in
             (sess.started_at, last_lock, last_commit, last_decision, sess.last_heartbeat) if t)
+        if sess.status == "paused":
+            # #3844: a pause is deliberate, so the windows above never apply.
+            # Only silence past paused_abandonment_days reads as abandoned.
+            return last_activity < paused_cutoff, last_activity
         cutoff = fast_cutoff if sess.last_heartbeat is not None else slow_cutoff
         if await _short_window_child(sess):
             cutoff = fast_cutoff
@@ -210,7 +215,7 @@ async def auto_complete_stale_sessions(db: AsyncSession) -> int:
     from ai_team_sync import external_reviewer
     candidates = []
     for sess in (await db.execute(
-            select(Session).where(Session.status == "active"))).scalars().all():
+            select(Session).where(Session.status.in_(("active", "paused"))))).scalars().all():
         if external_reviewer.reviewer_identity(sess.agent, sess.developer):
             # This provisioned sender has no engineering scope or process heartbeat.
             continue
@@ -260,7 +265,7 @@ async def auto_complete_stale_sessions(db: AsyncSession) -> int:
                 select(Session).where(Session.id == session_id)
                 .execution_options(populate_existing=True))).scalar_one_or_none()
             idle, last_activity = ((await judge(sess)) if sess is not None
-                                   and sess.status == "active" else (False, now))
+                                   and sess.status in ("active", "paused") else (False, now))
             if not idle:
                 # Nothing written: commit only ends the transaction and frees the
                 # writer lock. Not rollback, which would expire every object the
@@ -268,6 +273,7 @@ async def auto_complete_stale_sessions(db: AsyncSession) -> int:
                 await db.commit()
                 continue
             heartbeated = sess.last_heartbeat is not None
+            judged_status = sess.status
 
             # COMPARE-AND-SET (#2811), kept under the guard as defense in depth:
             # complete only the row that was judged -- still active, same
@@ -276,7 +282,7 @@ async def auto_complete_stale_sessions(db: AsyncSession) -> int:
             judged = sess.last_heartbeat
             flipped = await db.execute(
                 update(Session)
-                .where(Session.id == sess.id, Session.status == "active",
+                .where(Session.id == sess.id, Session.status == judged_status,
                        Session.last_heartbeat.is_(None) if judged is None
                        else Session.last_heartbeat == judged)
                 .values(status="completed", completed_at=now, auto_completed=True)
@@ -334,7 +340,23 @@ async def auto_complete_stale_sessions(db: AsyncSession) -> int:
             # later heartbeat on a reaper-completed session is proof this
             # decision was wrong and resurrects it; the same heartbeat on an
             # operator-completed session must not.
-            if heartbeated:
+            if judged_status == "paused":
+                # #3844: released as abandoned. Reversible like any reap (a
+                # heartbeat from a live holder resurrects it), but it never
+                # returns as its ticket's owner, so its unread general ticket
+                # mail goes to the next owner now instead of waiting with it.
+                reason = (f"paused and silent >{settings.paused_abandonment_days}d, "
+                          "released as abandoned")
+                sess.released_as_abandoned = json.dumps({
+                    "kind": "paused_silence", "released_at": now.isoformat(),
+                    "last_activity": last_activity.isoformat(),
+                    "threshold_days": settings.paused_abandonment_days,
+                    "ticket_id": sess.ticket_id, "ticket_role": sess.ticket_role})
+                if sess.ticket_id is not None:
+                    from ai_team_sync import ticket_roles
+                    await ticket_roles.reconcile_ticket_mail(
+                        db, sess.ticket_id, sess.creator_uid, holder_id=sess.id)
+            elif heartbeated:
                 reason = f"silent >{settings.session_heartbeat_timeout_minutes}m (heartbeat lost)"
             elif await _short_window_child(sess):
                 # #3843 (Codex 45dcfbde Q3): say the window that actually applied.

@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from pydantic import BaseModel
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -1684,6 +1685,22 @@ async def _resolve_parent(db: AsyncSession, request: Request, body: SessionCreat
     return parent.id
 
 
+def _terminal_message(session: Session, what: str) -> str:
+    """Why a completed, non-reaped session cannot come back."""
+    try:
+        record = json.loads(getattr(session, "released_as_abandoned", "") or "{}")
+    except ValueError:
+        record = {}
+    if isinstance(record, dict) and record.get("kind") == "operator":
+        return (f"Session was released as abandoned by operator ruling "
+                f"{record.get('decision_id')}; {what}. Its authority ended with the release: "
+                "start a new session.")
+    if what == "heartbeat refused":
+        return ("Session was completed by its owner; heartbeat refused. "
+                "Start a new session rather than reopening finished work.")
+    return "Owner-completed session is terminal; start a new session"
+
+
 def _require_session_capability(request: Request, session: Session) -> None:
     """A status transition belongs to this exact session, not another same-UID actor."""
     token = request.headers.get("X-ATS-Approval-Token", "")
@@ -1714,7 +1731,7 @@ async def update_session(session_id: str, body: SessionUpdate, request: Request,
     # late heartbeat, and its unread mail was never released.
     if (session.status == "completed" and not session.auto_completed
             and body.status in ("active", "paused")):
-        raise HTTPException(409, "Owner-completed session is terminal; start a new session")
+        raise HTTPException(409, _terminal_message(session, "it is terminal"))
 
     # ONE DOOR (#2760). A session the reaper stripped carries an armed journal,
     # and the only path that may spend it is the heartbeat — the one signal that
@@ -1966,6 +1983,235 @@ async def complete_session_alias(
     return await update_session(session_id, patch, request, db)
 
 
+# ---------------------------------------------------------------------------
+# #3844: operator-authorized release of an explicitly abandoned session.
+#
+# A session whose process is gone and whose capability nobody holds can never be
+# completed by anyone (every status change needs its own capability), and a
+# PAUSED owner is never reaped before paused_abandonment_days, so its ticket can
+# never get a new owner. This route completes such a session ONLY on the
+# operator's own Telegram tap: the requester files a question through Echo
+# (ask_operator, question_key "release-abandoned-<session id>", options
+# "Release" / "Keep"), and the server reads the recorded answer from Echo itself
+# with the question's delivery token. Echo records a tap only from the
+# operator's chat, so no agent can supply this authority. The release is
+# terminal (a heartbeat does not reopen it), journaled on the session, announced
+# to the ticket, and emitted as a completion event.
+# ---------------------------------------------------------------------------
+
+RELEASE_LABEL = "Release"
+_QID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+_DELIVERY_TOKEN_RE = re.compile(r"^[0-9a-f]{48,128}$")
+
+
+def release_question_key(session_id: str) -> str:
+    return f"release-abandoned-{session_id}"
+
+
+class AbandonedReleaseRequest(BaseModel):
+    question_id: str
+    delivery_token: str
+    requested_by_session_id: str
+
+
+async def operator_release_ruling(question_id: str, delivery_token: str) -> dict:
+    """Echo's record of the operator's answer to one release question.
+
+    Fails CLOSED: anything but a readable 200 refuses the release."""
+    import httpx
+    url = f"{completion_events.echo_url()}/api/operator-questions/{question_id}/answer"
+    try:
+        async with httpx.AsyncClient(trust_env=False, timeout=10.0) as client:
+            r = await client.get(url, headers={"X-Operator-Question-Token": delivery_token})
+    except httpx.HTTPError as exc:
+        raise HTTPException(503, {
+            "error": "operator_ruling_unavailable",
+            "message": (f"Echo could not be asked for the operator's ruling "
+                        f"({type(exc).__name__}); nothing was released.")})
+    if r.status_code == 403:
+        raise HTTPException(403, {
+            "error": "operator_ruling_not_yours",
+            "message": "Echo refused this question id / delivery token pair; nothing was released."})
+    try:
+        data = r.json() if r.status_code == 200 else None
+    except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        raise HTTPException(503, {
+            "error": "operator_ruling_unavailable",
+            "message": f"Echo answered HTTP {r.status_code} without a ruling; nothing was released."})
+    return data
+
+
+def release_ruling_problem(ruling: dict, target: Session, question_id: str) -> str | None:
+    """Why this ruling does NOT authorize releasing `target`, or None when it does."""
+    if ruling.get("question_id") != question_id:
+        return "Echo returned a different question"
+    if ruling.get("answered") is not True:
+        return f"the operator has not answered question {question_id} yet"
+    if ruling.get("question_key") != release_question_key(target.id):
+        return (f"question {question_id} is not the release question for session {target.id} "
+                f"(its key must be {release_question_key(target.id)})")
+    if target.id not in str(ruling.get("question") or ""):
+        return f"the question the operator answered does not name session {target.id}"
+    if target.ticket_id is not None and ruling.get("tower_task_id") != target.ticket_id:
+        return (f"the ruling was recorded on ticket #{ruling.get('tower_task_id')}, not on "
+                f"#{target.ticket_id}, the ticket this session works")
+    if ruling.get("answer") != RELEASE_LABEL:
+        return f"the operator answered {ruling.get('answer')!r}, not {RELEASE_LABEL!r}"
+    if not ruling.get("decision_id"):
+        return "the ruling carries no decision id"
+    return None
+
+
+def _idle_seconds(s: Session) -> float | None:
+    """Idle time from the reaper's activity signal (started_at, heartbeat, newest
+    lock/commit/decision), leaving out the server's own work-admission record."""
+    def _aware(dt):
+        return dt.replace(tzinfo=timezone.utc) if dt and dt.tzinfo is None else dt
+    times = [s.started_at, s.last_heartbeat]
+    times += [x.created_at for x in (s.locks or [])]
+    times += [x.created_at for x in (s.decisions or [])
+              if getattr(x, "record_kind", "") != admission.ADMISSION_RECORD_KIND]
+    times += [x.created_at for x in (s.commits or [])]
+    aware = [_aware(t) for t in times if t]
+    if not aware:
+        return None
+    return (datetime.now(timezone.utc) - max(aware)).total_seconds()
+
+
+async def _load_with_activity(db: AsyncSession, session_id: str) -> Session | None:
+    return (await db.execute(
+        select(Session).where(Session.id == session_id)
+        .options(selectinload(Session.locks), selectinload(Session.decisions),
+                 selectinload(Session.commits))
+        .execution_options(populate_existing=True))).scalar_one_or_none()
+
+
+def _releasable_or_refuse(target: Session) -> float:
+    if target.status not in ticket_roles.LIVE_STATUSES:
+        raise HTTPException(409, {
+            "error": "not_releasable",
+            "message": f"session {target.id} is {target.status}; only an active or paused "
+                       "session can be released as abandoned",
+            "session_id": target.id, "status": target.status})
+    idle = _idle_seconds(target)
+    window = settings.session_heartbeat_timeout_minutes * 60
+    if idle is None or idle <= window:
+        raise HTTPException(409, {
+            "error": "session_live",
+            "message": (f"session {target.id} showed activity "
+                        f"{'just now' if idle is None else f'{int(idle // 60)} min ago'}, inside "
+                        f"the {settings.session_heartbeat_timeout_minutes}-min heartbeat window; "
+                        "a live session is never released as abandoned"),
+            "session_id": target.id})
+    return idle
+
+
+@router.post("/{session_id}/release-abandoned", response_model=SessionResponse)
+async def release_abandoned_session(session_id: str, body: AbandonedReleaseRequest,
+                                    request: Request, db: AsyncSession = Depends(get_db)):
+    """Complete an abandoned session on the operator's recorded Telegram ruling (#3844).
+
+    The requester is an active session proving itself with its own capability
+    (X-ATS-Approval-Token); the authority is the operator's tap, read from Echo.
+    Refused, with nothing changed, when: the ruling is missing, unanswered, for
+    another question, session or ticket, or not "Release"; Echo cannot be asked;
+    the target is completed or shows activity inside the heartbeat window."""
+    if not _QID_RE.match(body.question_id) or not _DELIVERY_TOKEN_RE.match(body.delivery_token):
+        raise HTTPException(422, "question_id must be a UUID and delivery_token the question's hex token")
+    requester = await db.get(Session, body.requested_by_session_id)
+    if requester is None:
+        raise HTTPException(404, "Requesting session not found")
+    _require_session_capability(request, requester)
+    if requester.status != "active":
+        raise HTTPException(409, f"requesting session {requester.id} is {requester.status}")
+    if external_reviewer.reviewer_identity(requester.agent, requester.developer):
+        raise HTTPException(403, "an external reviewer session cannot release sessions")
+    if requester.id == session_id:
+        raise HTTPException(422, "a session cannot release itself; complete it instead")
+    target = await _load_with_activity(db, session_id)
+    if target is None:
+        raise HTTPException(404, "Session not found")
+    _releasable_or_refuse(target)
+
+    # The ruling is read OUTSIDE the writer lock: a slow Echo never stalls ATS.
+    ruling = await operator_release_ruling(body.question_id, body.delivery_token)
+    problem = release_ruling_problem(ruling, target, body.question_id)
+    if problem:
+        raise HTTPException(403, {"error": "no_operator_ruling",
+                                  "message": f"{problem}; nothing was released.",
+                                  "session_id": target.id})
+
+    from ai_team_sync.routers.locks import acquisition_guard
+    async with acquisition_guard(db):
+        # Decided again under the guard: activity that committed meanwhile wins.
+        target = await _load_with_activity(db, session_id)
+        try:
+            idle = _releasable_or_refuse(target)
+        except HTTPException:
+            await db.commit()  # ends the transaction only
+            raise
+        loaded_status, judged = target.status, target.last_heartbeat
+        now = datetime.now(timezone.utc)
+        flipped = await db.execute(
+            update(Session)
+            .where(Session.id == target.id, Session.status == loaded_status,
+                   Session.last_heartbeat.is_(None) if judged is None
+                   else Session.last_heartbeat == judged)
+            .values(status="completed", completed_at=now, auto_completed=False)
+            .execution_options(synchronize_session=False))
+        if flipped.rowcount != 1:
+            await db.commit()
+            raise HTTPException(409, {"error": "session_status_changed",
+                                      "message": f"session {target.id} changed while being "
+                                                 "released; nothing was applied. Retry.",
+                                      "session_id": target.id})
+        set_committed_value(target, "status", "completed")
+        set_committed_value(target, "completed_at", now)
+        set_committed_value(target, "auto_completed", False)
+        released = (await db.execute(
+            select(ScopeLock).where(ScopeLock.session_id == target.id))).scalars().all()
+        record = {
+            "kind": "operator", "released_at": now.isoformat(),
+            "question_id": body.question_id, "decision_id": ruling.get("decision_id"),
+            "answered_at": ruling.get("answered_at"), "tower_task_id": ruling.get("tower_task_id"),
+            "requested_by_session_id": requester.id, "requested_by_agent": requester.agent,
+            "idle_seconds": int(idle), "prior_status": loaded_status,
+            "ticket_id": target.ticket_id, "ticket_role": target.ticket_role,
+            "locks_released": [{"pattern": l.pattern, "mode": l.mode} for l in released]}
+        for lock in released:
+            await db.delete(lock)
+        target.reaped_locks = ""  # terminal: nothing to restore
+        target.released_as_abandoned = json.dumps(record)
+        target.summary = replace_lifecycle_marker(
+            target.summary,
+            f"[released as abandoned: operator ruling {ruling.get('decision_id')}]")
+        await release_unread_ticket_messages(db, target.id)
+        await _queue_ticket_event(
+            db, target,
+            f"Session {target.id} ({target.agent}) on ticket #{target.ticket_id} was released "
+            f"as abandoned by operator ruling {ruling.get('decision_id')} (question "
+            f"{body.question_id}, requested by {requester.id}). It no longer owns or holds "
+            "anything on this ticket.")
+        # Echo's completion consumer knows two reasons; a release is the server
+        # completing a session without its holder, i.e. a reap (marker says which).
+        await completion_events.record_completion(db, target, completion_events.REAPED)
+        await db.commit()
+    if target.ticket_id is not None:
+        if await ticket_roles.reconcile_ticket_mail(db, target.ticket_id, target.creator_uid):
+            await db.commit()
+    logger.warning("session %s released as abandoned by operator ruling %s (requested by %s)",
+                   target.id, ruling.get("decision_id"), requester.id)
+    completion_events.kick()
+    from ai_team_sync.events import broadcast_event
+    await broadcast_event(target.id, "session.released_as_abandoned", {
+        "session_id": target.id, "decision_id": ruling.get("decision_id"),
+        "requested_by_session_id": requester.id, "locks_released": len(released)})
+    target = await _load_with_activity(db, target.id)
+    return _session_to_response(target)
+
+
 @router.post("/{session_id}/heartbeat", response_model=SessionResponse)
 async def heartbeat_session(session_id: str, request: Request, db: AsyncSession = Depends(get_db)):
     """Liveness ping: bump last_heartbeat to now. Cheap, idempotent, called often
@@ -2038,11 +2284,7 @@ async def _heartbeat_attempt(session_id: str, request: Request,
                 "Start a new session.",
             )
         if not getattr(session, "auto_completed", False):
-            raise HTTPException(
-                409,
-                "Session was completed by its owner; heartbeat refused. "
-                "Start a new session rather than reopening finished work.",
-            )
+            raise HTTPException(409, _terminal_message(session, "heartbeat refused"))
         # THE CLAIM IS TAKEN HERE, by the handler that owns the transaction, and
         # held until that transaction has definitively committed or rolled back.
         # Restoration's writes and the commit that makes them real are one

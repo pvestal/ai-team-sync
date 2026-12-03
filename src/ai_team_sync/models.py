@@ -107,6 +107,15 @@ class Session(Base):
     # re-anchored since (#2760 F4). An owner completion empties this field
     # permanently — see routers.sessions.update_session (#2760 F1).
     reaped_locks: Mapped[str] = mapped_column(Text, default="")
+    # #3844: why this session was RELEASED AS ABANDONED, as JSON, '' when it
+    # never was. {"kind": "operator", ...} = the operator's Telegram ruling
+    # released it (terminal: no heartbeat reopens it); {"kind":
+    # "paused_silence", ...} = the reaper completed a paused session silent
+    # past paused_abandonment_days (reversible, like any reap). Either way the
+    # session never returns as its ticket's owner (ticket_roles
+    # .yield_ownership_if_taken): ownership released as abandoned is not
+    # reclaimed by a heartbeat. Kept after a return, as history.
+    released_as_abandoned: Mapped[str] = mapped_column(Text, default="", server_default="")
     # The lanes resurrection REFUSED to give back, as a JSON list of patterns
     # (#2760 item 3). Durable because the authority question outlives the request
     # that answered it: the heartbeat response carries `locks_not_restored`, but

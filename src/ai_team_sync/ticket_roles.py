@@ -155,12 +155,20 @@ async def yield_ownership_if_taken(db: AsyncSession, session: Session) -> bool:
     """A reaped owner coming back finds the ticket owned by someone else.
 
     It returns as a contributor instead of breaking the one-owner rule. Called
-    before the status flips back to a live state. Returns True when demoted.
+    before the status flips back to a live state, on every path that revives a
+    completed session (heartbeat resurrection and PATCH reopen). Returns True
+    when demoted.
+
+    #3844: an owner RELEASED AS ABANDONED never comes back as owner, whether or
+    not anyone has taken the ticket yet: its ownership was released, and a
+    heartbeat is not a claim. It may take ownership again only the way any
+    session does, by starting as owner.
     """
     if session.ticket_role != OWNER:
         return False
-    if await live_owner(db, session.ticket_id, session.creator_uid,
-                        exclude_id=session.id) is None:
+    if (not (getattr(session, "released_as_abandoned", "") or "")
+            and await live_owner(db, session.ticket_id, session.creator_uid,
+                                 exclude_id=session.id) is None):
         return False
     # Scoped -> contributor, unscoped -> reviewer, as at creation.
     session.ticket_role = CONTRIBUTOR if json.loads(session.scope or "[]") else REVIEWER

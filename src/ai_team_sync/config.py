@@ -60,6 +60,12 @@ class Settings(BaseSettings):
     # heartbeat cadence (a per-turn Stop hook) so a slow-but-live session is never
     # falsely reaped.
     session_heartbeat_timeout_minutes: int = 20
+    # #3844: a PAUSED session is never reaped on the windows above (a pause is
+    # deliberate). Silent this many days, it is treated as abandoned and the
+    # reaper completes it through its own reversible path; it never returns as
+    # its ticket's owner. Conservative by design: shorter cases go through the
+    # operator-authorized release (POST /api/sessions/{id}/release-abandoned).
+    paused_abandonment_days: int = 30
 
     # Keys ATS does not declare are ignored, and validation errors never echo
     # the rejected value (#3586).

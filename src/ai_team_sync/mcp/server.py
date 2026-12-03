@@ -258,7 +258,96 @@ def _caller_agent_session() -> str | None:
 _IN_PROCESS_TARGETING_TOOLS = frozenset({
     "log_decision", "pause_session", "resume_session", "extend_scope",
     "readdress_message", "message_status", "send_message", "message_inbox",
-    "acknowledge_message", "delete_lock", "reconcile_delegation", "ask_operator"})
+    "acknowledge_message", "delete_lock", "reconcile_delegation", "ask_operator",
+    "release_abandoned_session"})
+
+
+RELEASE_LABEL = "Release"
+
+
+def _release_question(target: dict, reason: str) -> str:
+    """The operator's question, built from the target's LIVE facts (#3844). The
+    server checks that the question he answered names this exact session."""
+    idle = target.get("idle_seconds")
+    silent = (f"silent {int(idle // 86400)} day(s) {int(idle % 86400 // 3600)} h"
+              if isinstance(idle, (int, float)) else "silent for an unknown time")
+    role = target.get("ticket_role") or "session"
+    ticket = f" of ticket #{target['ticket_id']}" if target.get("ticket_id") else ""
+    blocked = (f" While it stays {target.get('status')}, ticket #{target['ticket_id']} cannot "
+               "get a new owner." if target.get("ticket_role") == "owner" else "")
+    text = (f"An ATS {target.get('status')} {role}{ticket} looks abandoned: "
+            f"{target.get('agent')}, {silent}, holding {target.get('lock_count', 0)} lock(s)."
+            f"{blocked} Release completes it permanently and frees its locks and ticket "
+            f"ownership; Keep leaves it as it is.")
+    suffix = f" (session {target.get('id')})"
+    room = 700 - len(text) - len(suffix) - len(" Requester's reason: ")
+    if reason.strip() and room > 20:  # Echo takes at most 700 characters
+        text += f" Requester's reason: {reason.strip()[:room]}"
+    return (text + suffix)[-700:] if len(text + suffix) > 700 else text + suffix
+
+
+async def _release_abandoned(client, oq, own: str, arguments: dict) -> str:
+    target_id = str(arguments.get("target_session_id") or "")
+    question_key = f"release-abandoned-{target_id}"
+    r = await client.get(f"{SERVER_URL}/api/sessions/{target_id}")
+    if r.status_code != 200:
+        return f"❌ No session {target_id} (HTTP {r.status_code})."
+    target = r.json()
+    qid = str(arguments.get("question_id") or "")
+    if not qid:
+        if target.get("status") not in ("active", "paused"):
+            return f"❌ Session {target_id} is {target.get('status')}; nothing to release."
+        ticket = target.get("ticket_id") or arguments.get("tower_task_id")
+        if not ticket:
+            return "❌ This session has no ticket: pass tower_task_id, the ticket to record his ruling on."
+        ask = {"tower_task_id": ticket, "question_key": question_key,
+               "question": _release_question(target, str(arguments.get("reason") or "")),
+               "options": [
+                   {"label": RELEASE_LABEL,
+                    "ruling": f"Release ATS session {target_id} as abandoned: complete it "
+                              "permanently and free its locks and ticket ownership."},
+                   {"label": "Keep", "ruling": f"Leave ATS session {target_id} as it is."}],
+               "context": {"project": "ATS coordination",
+                           "detail": f"ticket #{ticket}; requested by session {own}"},
+               "moments_blocked": 10 if target.get("ticket_role") == "owner" else 0}
+        token = oq.delivery_token(_capability_for(own), own, ticket, question_key)
+        resp = await client.post(f"{oq.ECHO_URL}/api/operator-questions",
+                                 json=oq.ask_payload(own, ask, token), timeout=90.0)
+        try:
+            data = resp.json()
+        except ValueError:
+            data = resp.text
+        if resp.status_code == 200 and isinstance(data, dict) and data.get("ok"):
+            if data.get("delivery_token") == token:
+                oq.remember(own, data["question_id"], token)
+            return (oq.format_ask_result(resp.status_code, data)
+                    + f"\nWhen he taps {RELEASE_LABEL}, call release_abandoned_session again with "
+                      f"target_session_id={target_id} question_id={data['question_id']} "
+                      "from this same session.")
+        return oq.format_ask_result(resp.status_code, data)
+    state = await client.get(f"{oq.ECHO_URL}/api/operator-questions/{qid}", timeout=30.0)
+    if state.status_code != 200:
+        return f"❌ Echo has no question {qid} (HTTP {state.status_code})."
+    q = state.json()
+    if q.get("question_key") != question_key:
+        return f"❌ Question {qid} is not the release question for session {target_id}."
+    token = oq.delivery_token(_capability_for(own), own, q.get("tower_task_id"), question_key)
+    resp = await client.post(
+        f"{SERVER_URL}/api/sessions/{target_id}/release-abandoned",
+        json={"question_id": qid, "delivery_token": token, "requested_by_session_id": own},
+        headers={"X-ATS-Approval-Token": _capability_for(own)}, timeout=60.0)
+    if resp.status_code == 200:
+        done = resp.json()
+        return (f"✅ Session {target_id} released as abandoned on the operator's ruling: status "
+                f"{done.get('status')}, {done.get('lock_count', 0)} lock(s) held. "
+                f"Summary: {done.get('summary')}")
+    try:
+        detail = resp.json().get("detail")
+    except (ValueError, AttributeError):
+        detail = resp.text
+    if isinstance(detail, dict):
+        detail = f"{detail.get('error')}: {detail.get('message')}"
+    return f"❌ Not released (HTTP {resp.status_code}): {str(detail)[:500]}"
 
 
 def _remember_in_process(session_id: str, token: str, *, make_default: bool = True,
@@ -655,6 +744,30 @@ async def list_tools() -> list[Tool]:
                 "test": {"type": "boolean", "description": "Label it test and send it now."},
                 "session_id": _OWN_SESSION_SCHEMA,
             }, "required": ["tower_task_id", "question_key", "question"]},
+        ),
+        Tool(
+            name="release_abandoned_session",
+            description=(
+                "Release an ABANDONED session (process gone, capability held by nobody) on the "
+                "operator's own Telegram ruling (#3844). Step 1, without question_id: asks him "
+                "'Release' / 'Keep' with the session's live facts. Step 2, after he taps Release: "
+                "call again with question_id and ATS completes it, permanently: its locks and "
+                "ticket ownership are freed, the release is recorded on it with his decision id. "
+                "Refused if he answered anything else, or the session shows activity in the "
+                "last 20 minutes. Paused sessions silent 30+ days are released automatically by "
+                "the reaper; this is for the cases before that. Step 2 must come from the same "
+                "session that asked."),
+            inputSchema={"type": "object", "properties": {
+                "target_session_id": {"type": "string", "pattern": "^[0-9a-f-]{36}$",
+                                      "description": "The abandoned session to release."},
+                "question_id": {"type": "string",
+                                "description": "Step 2: the question id step 1 returned."},
+                "tower_task_id": {"type": "integer", "minimum": 1,
+                                  "description": "Only for a target with no ticket: the ticket to record the ruling on."},
+                "reason": {"type": "string", "maxLength": 300,
+                           "description": "Step 1: why you believe it is abandoned (shown to the operator)."},
+                "session_id": _OWN_SESSION_SCHEMA,
+            }, "required": ["target_session_id"]},
         ),
         Tool(
             name="message_inbox",
@@ -1702,6 +1815,15 @@ async def _call_tool_impl(name: str, arguments: dict[str, Any]) -> list[TextCont
                             "after the operator answers."))]
                 return [TextContent(type="text", text=oq.format_ask_result(
                     response.status_code, data, info_only=info_only))]
+            if name == "release_abandoned_session":
+                from ai_team_sync import operator_questions as oq
+                refusal = await deny_mutation(client)
+                if refusal:
+                    return [TextContent(type="text", text=f"❌ {refusal}")]
+                if not active_session_id or not _holds_capability(active_session_id):
+                    return [TextContent(type="text", text=_missing_capability(name, active_session_id))]
+                return [TextContent(type="text", text=await _release_abandoned(
+                    client, oq, active_session_id, arguments))]
             if (name == "send_message" or name == "message_inbox" or
                     name == "acknowledge_message" or name == "message_status" or
                     name == "readdress_message"):
