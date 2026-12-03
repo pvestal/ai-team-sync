@@ -434,3 +434,56 @@ async def test_lifecycle_records_never_crowd_out_decisions(client):
                                                          "record_kind": "lifecycle"})).json()
     assert len(kinds) == 1
     assert (await client.get(f"/api/sessions/{owner}")).json()["decision_count"] == 1
+
+
+
+# ---- confirmation d7f7f1fa: D1, D4 (fixed without a further round, operator cap) ----
+
+async def test_a_resurfaced_message_pairs_each_recipient_with_its_own_time(client):
+    """D1: surfaced to alpha, readdressed, surfaced to beta: beta never gets alpha's time."""
+    a, a_tok = await _new(client, "claude-code:alpha", role="contributor", scope=["x.py"])
+    b, b_tok = await _new(client, "claude-code:beta", role="reviewer")
+    sender, sender_tok = await _new(client, "codex:sender", role="reviewer")
+    note = (await client.post("/api/messages", json={
+        "sender_session_id": sender, "recipient_session_id": a, "body": "for alpha"},
+        headers=auth(sender_tok))).json()
+    first = (await client.post(f"/api/messages/{note['id']}/surface", json={
+        "recipient_session_id": a, "surface_id": "s-a", "channel": "mcp_inbox"},
+        headers=auth(a_tok))).json()
+    assert (await client.patch(f"/api/sessions/{a}", json={"status": "completed"},
+                               headers=auth(a_tok))).status_code == 200
+    assert (await client.post(f"/api/messages/{note['id']}/readdress", json={
+        "sender_session_id": sender, "recipient_session_id": b},
+        headers=auth(sender_tok))).status_code == 200
+    second = (await client.post(f"/api/messages/{note['id']}/surface", json={
+        "recipient_session_id": b, "surface_id": "s-b", "channel": "codex_hook"},
+        headers=auth(b_tok))).json()
+    states, _ = await _view(client)
+    entry = states["message_surfaced"]["entries"][0]
+    assert entry["surfaced_to_session_id"] == b and entry["channel"] == "codex_hook"
+    assert entry["at"].startswith(second["last_surfaced_at"][:19])
+    assert entry["first_surfaced_at"].startswith(first["first_surfaced_at"][:19])
+    assert entry["first_surfaced_to"].startswith("not recorded")
+
+
+async def test_an_oversized_stored_restart_unit_stays_bounded(client, db_session):
+    """D4: a 2 MiB restart unit copied into a deployed record must not reach the connector whole."""
+    owner, tok = await _new(client, "claude-code:owner")
+    restart = await client.post("/api/restarts", json={
+        "unit": "ats-server", "session_id": owner, "reason": "release"})
+    rid = restart.json()["id"]
+    from ai_team_sync.models import ServiceRestart
+    row = await db_session.get(ServiceRestart, rid)
+    row.unit = "u" * (2 * 1024 * 1024)          # as Codex's probe stored it
+    await db_session.commit()
+    await _record(client, owner, tok, "deployed", revisions=[{"repo": "r", "commit": "7323a13"}],
+                  restart_ids=[rid])
+    # an older record written before the cap, carrying the whole value
+    db_session.add(Decision(session_id=owner, ticket_id=TICKET, record_kind="lifecycle",
+                            title="lifecycle deployed slice-old", chosen=json.dumps({
+                                "state": "deployed", "work_item": "slice-old", "evidence": "e",
+                                "restarts": [{"id": rid, "unit": "v" * (2 * 1024 * 1024)}]}),
+                            reasoning="e", files="[]"))
+    await db_session.commit()
+    r = await client.get(f"/api/tickets/{TICKET}/lifecycle")
+    assert r.status_code == 200 and len(r.content) < 60_000, len(r.content)

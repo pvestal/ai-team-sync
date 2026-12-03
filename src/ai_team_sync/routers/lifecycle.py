@@ -80,6 +80,25 @@ async def _ticket_envelope(ticket_id: int) -> dict[str, Any]:
 
 
 _FIELD_CAP = 300   # every string read from another record is capped (Codex 9e1e31a7 D4)
+_ENTRY_STRING_CAP = 2000
+_ENTRY_LIST_CAP = 20
+
+
+def _bounded(value: Any, depth: int = 0) -> Any:
+    """Every entry leaves this route bounded, whatever any stored record holds
+    (Codex d7f7f1fa D4: an oversized restart unit inside a recorded state)."""
+    if isinstance(value, str):
+        return _cap(value, _ENTRY_STRING_CAP)
+    if depth > 4:
+        return "[nested too deep]"
+    if isinstance(value, dict):
+        return {str(k)[:80]: _bounded(v, depth + 1) for k, v in list(value.items())[:40]}
+    if isinstance(value, list):
+        out = [_bounded(v, depth + 1) for v in value[:_ENTRY_LIST_CAP]]
+        if len(value) > _ENTRY_LIST_CAP:
+            out.append(f"[+{len(value) - _ENTRY_LIST_CAP} more]")
+        return out
+    return value
 
 
 def _cap(v: Any, n: int = _FIELD_CAP) -> Any:
@@ -168,8 +187,8 @@ async def record_state(ticket_id: int, body: LifecycleRecord, request: Request,
                 # A restart that did not come back did not deploy anything (Codex 9e1e31a7 D3).
                 _refuse(409, "restart_not_completed",
                         f"restart record {rid} ({row.unit}) has outcome {row.outcome!r}")
-            restarts.append({"id": row.id, "unit": row.unit, "at": lc.iso(row.created_at),
-                             "outcome": row.outcome, "session_id": row.session_id,
+            restarts.append({"id": row.id, "unit": _cap(row.unit, 100), "at": lc.iso(row.created_at),
+                             "outcome": _cap(row.outcome, 20), "session_id": row.session_id,
                              "old_pid": row.old_pid, "new_pid": row.new_pid})
         payload["restarts"] = restarts
     if state == "implementation_completed":
@@ -251,17 +270,26 @@ async def _message_states(db: AsyncSession, ticket_id: int,
                   "recipient_session_id": m.original_recipient_session_id or m.recipient_session_id,
                   "addressing": _cap(m.addressing_mode, 20)} for m in rows]
     s_total, s_rows = await _count_and_newest(
-        db, base.where(AgentMessage.first_surfaced_at.is_not(None)), AgentMessage.first_surfaced_at)
+        db, base.where(AgentMessage.first_surfaced_at.is_not(None)),
+        func.coalesce(AgentMessage.last_surfaced_at, AgentMessage.first_surfaced_at))
     surfaced = []
     for m in s_rows:
-        # The recipient the message was SURFACED to, as stored at that time; a
-        # later readdress does not rewrite it (Codex 9e1e31a7 D1).
+        # The surface writer stores the LATEST recipient, time and channel
+        # together (and keeps only the first time of the first surfacing), so the
+        # entry pairs only what was written together: the latest surfacing
+        # (Codex 9e1e31a7 D1, d7f7f1fa D1). An earlier surfacing to another
+        # recipient keeps its time, stated without a recipient.
         to = m.surfaced_recipient_session_id
-        surfaced.append({**common(m), "at": lc.iso(m.first_surfaced_at),
-                         "surfaced_to_session_id": to,
-                         "surfaced_to_agent": await _agent_of(db, to, agents),
-                         "surface_count": m.surface_count,
-                         "channel": _cap(m.surfaced_channel, 80) or None})
+        latest = m.last_surfaced_at or m.first_surfaced_at
+        entry = {**common(m), "at": lc.iso(latest),
+                 "surfaced_to_session_id": to,
+                 "surfaced_to_agent": await _agent_of(db, to, agents),
+                 "surface_count": m.surface_count,
+                 "channel": _cap(m.surfaced_channel, 80) or None}
+        if m.last_surfaced_at is not None and m.first_surfaced_at != m.last_surfaced_at:
+            entry["first_surfaced_at"] = lc.iso(m.first_surfaced_at)
+            entry["first_surfaced_to"] = "not recorded (only the latest recipient is stored)"
+        surfaced.append(entry)
     a_total, a_rows = await _count_and_newest(
         db, base.where(AgentMessage.acknowledged_at.is_not(None)), AgentMessage.acknowledged_at)
     acked = []
@@ -330,7 +358,7 @@ async def ticket_lifecycle(ticket_id: int, work_item: str | None = Query(None, m
                             else "ats_verify_delegations" if key == "review_completed"
                             else "lifecycle_records"),
             "scope": "ticket" if key in lc.DERIVED_STATES else (work_item or "all work items"),
-            "count": total, "entries": entries, "recorded": total > 0})
+            "count": total, "entries": [_bounded(e) for e in entries], "recorded": total > 0})
     return {"ticket_id": ticket_id, "work_item": work_item,
             "work_items": work_items[:50], "states": states,
             "rule": ("each state is shown only from its own evidence; a later state is never "
