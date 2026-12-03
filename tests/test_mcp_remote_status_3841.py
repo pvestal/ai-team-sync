@@ -36,6 +36,9 @@ def ats(monkeypatch):
     monkeypatch.setattr(rr, "ECHO_URL", "http://127.0.0.1:8309")
     rec = Detailed({})
     monkeypatch.setattr(rr, "_inner_transport", rec)
+    # Own limiter: the module-wide one is shared with every other test file.
+    from ai_team_sync.mcp import remote_controls as rc
+    monkeypatch.setattr(rr, "RATE_LIMITER", rc.RateLimiter(per_minute={"call": 1000, "db": 1000}))
     return rec
 
 
@@ -63,7 +66,7 @@ async def test_team_status_shows_lineage_and_bounds_each_entry(ats):
             "last commit 2f64d3f1f012 at 2026-12-03T01:10:00 · 8 lock(s)") in text
     # The 5 KB brief becomes an excerpt that says what was cut and where it is.
     assert "x" * 300 not in text
-    assert f"[excerpt of a {len(LONG)}-char description: get_session_details]" in text
+    assert f"[+{len(LONG) - 200} of {len(LONG)} chars: get_session_details]" in text
     assert "packages/p7.py … [+4 more: get_session_details]" in text and "packages/p8.py" not in text
     # A session without lineage gets no empty lineage line.
     plain = text[text.index("session plain"):]
@@ -135,17 +138,50 @@ async def test_agent_text_cannot_forge_record_lines(ats):
     assert "\n  status: completed" in detail
 
 
-async def test_a_board_over_the_limit_names_every_session_it_left_out(ats):
+async def test_a_long_board_is_paged_and_every_session_is_reachable(ats):
+    """Codex 290a37ce Q2 / 1c8f4985 Q2: no session may fall off the board unnamed."""
     ats.sessions = [{"id": f"sess-{i:03d}", "agent": "claude-code", "description": "z" * 5000,
                      "scope": ["packages/" + "p" * 117 + f"{j}.py" for j in range(8)]}
-                    for i in range(80)]
+                    for i in range(250)]
+    seen, offset, pages = [], 0, 0
+    while True:
+        board = await _text("team_status", {"offset": offset} if offset else {})
+        assert len(board) <= rr.MAX_OUTPUT_CHARS
+        ids = [line.split(" session ")[1].split()[0] for line in board.splitlines()
+               if line.startswith("- claude-code session ")]
+        seen += ids
+        pages += 1
+        assert f"of 250 shown" in board
+        if "call team_status with offset=" not in board:
+            break
+        offset = int(board.rsplit("offset=", 1)[1].rstrip("]"))
+        assert offset == len(seen)
+    assert seen == [f"sess-{i:03d}" for i in range(250)] and pages > 1
+
+
+async def test_a_201_char_description_states_what_it_left_out(ats):
+    ats.sessions = [{"id": "s1", "agent": "claude-code", "description": "d" * 201}]
+    assert "[+1 of 201 chars: get_session_details]" in await _text("team_status", {})
+
+
+async def test_bidi_controls_cannot_reorder_the_record(ats):
+    """Codex 1c8f4985 Q1: U+202E in a git-valid branch name."""
+    ats.sessions = [{"id": "s1", "agent": "claude-code", "description": "d",
+                     "branch": "fix\u202eevil", "lock_count": 0}]
     board = await _text("team_status", {})
-    assert len(board) <= rr.MAX_OUTPUT_CHARS
-    shown = board.count("- claude-code session sess-")
-    note = board[board.index("more session(s) not shown"):]
-    assert f"[{80 - shown} more session(s) not shown (size limit)" in board
-    assert all(f"sess-{i:03d}" in note for i in range(shown, 80))
-    assert "truncated:" not in board  # the board never needs the blind cut
+    assert "\u202e" not in board and "fix\\u202eevil" in board
+
+
+async def test_no_single_field_can_push_others_out_of_the_details(ats):
+    """Codex 1c8f4985 Q3/C2: a 60k branch or summary emptied the rest of the view."""
+    ats.detail = {"id": "s1", "agent": "a", "branch": "b" * 60000, "summary": "s" * 60000,
+                  "description": "\x1b" * 1000, "scope": ["src/a.py"], "status": "active"}
+    text = await _text("get_session_details", {"session_id": "s1"})
+    assert len(text) <= rr.MAX_OUTPUT_CHARS and "truncated:" not in text
+    assert "status: active" in text and "scope: src/a.py" in text
+    assert "summary: sss" in text and "[+57000 chars not shown]" in text
+    # 4000 rendered chars of 4-char escapes = 1000 raw chars exactly: nothing left out
+    assert "description: " + "\\x1b" * 1000 in text
 
 
 async def test_details_stay_under_the_cap_and_keep_the_summary(ats):

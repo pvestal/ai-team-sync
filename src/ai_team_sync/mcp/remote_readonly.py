@@ -39,6 +39,7 @@ import os
 import re
 import stat
 import time
+import unicodedata
 import uuid
 from pathlib import Path
 from typing import Any
@@ -281,8 +282,12 @@ _ATS_TOOLS: list[Tool] = [
     ),
     Tool(
         name="team_status",
-        description="Read-only. Active agent sessions: who, ticket, scope, idle time.",
-        inputSchema={"type": "object", "properties": {}},
+        description=("Read-only. Active agent sessions: who, ticket, lineage (parent, branch, "
+                     "last commit), scope, idle time. Paged: a long board ends with the offset "
+                     "of the next page."),
+        inputSchema={"type": "object", "properties": {
+            "offset": {"type": "integer", "minimum": 0, "maximum": 100000,
+                       "description": "First session to show (default 0)."}}},
     ),
     Tool(
         name="get_session_details",
@@ -368,41 +373,63 @@ async def _decisions(c: httpx.AsyncClient, a: dict[str, Any]) -> list[TextConten
     return _text("\n".join(out))
 
 
-# #3841 slice B: team_status is a concise board, not a dump of every brief. A
-# delegated session's description can run to several KB; the board shows an
-# excerpt and says what it left out and where the rest is. Free text written
-# by local agents (descriptions, branch names, scope patterns) is shown, never
-# acted on: control characters are escaped so it cannot forge a line of the
-# record (Codex 290a37ce Q1).
+# #3841 slice B: team_status is a concise board, not a dump of every brief.
+# Free text written by local agents (descriptions, branch names, scope
+# patterns, agent labels) is shown, never acted on: every Unicode control,
+# format (incl. bidi overrides), line- and paragraph-separator character is
+# escaped, so it can neither forge a record line nor reorder the trusted text
+# beside it (Codex 290a37ce Q1, 1c8f4985 Q1). Every cut states how many RAW
+# characters it left out (290a37ce Q2, 1c8f4985 C2/Q2), and every field has its
+# own cap so no single field can push others out of a result (1c8f4985 Q3).
 _DESC_EXCERPT_CHARS = 200
 _SCOPE_SHOWN = 8
-_DETAIL_DESCRIPTION_CHARS = 4000
+_FIELD_CHARS = 300
+_DETAIL_FIELD_CHARS = {"description": 4000, "summary": 3000}
 _DETAIL_SCOPE_SHOWN = 100
-_OMITTED_IDS_SHOWN = 150
-# The board stops adding sessions before the whole-result cap, so the note
-# naming what it left out always fits (Codex 290a37ce Q2, Q3).
-_BOARD_BUDGET = MAX_OUTPUT_CHARS - 8000
-_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+# The board stops before the whole-result cap and says which page it showed.
+_BOARD_BUDGET = MAX_OUTPUT_CHARS - 2000
+_ESCAPED_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"})
 
 
-def _escape(text: Any, keep_newlines: bool = False) -> str:
-    def esc(m: re.Match) -> str:
-        ch = m.group()
-        if keep_newlines and ch == "\n":
-            return "\n  "  # a continuation line, indented: never a new field line
+def _render_char(ch: str, keep_newlines: bool, flatten_ws: bool) -> str:
+    if ch == "\n" and keep_newlines:
+        return "\n  "  # a continuation line, indented: never a new field line
+    if flatten_ws and ch.isspace():
+        return " "
+    if unicodedata.category(ch) in _ESCAPED_CATEGORIES:
         code = ord(ch)
-        return f"\\x{code:02x}" if code < 0x100 else f"\\u{code:04x}"
-    return _CONTROL.sub(esc, str(text))
+        return f"\\x{code:02x}" if code < 0x100 else (
+            f"\\u{code:04x}" if code < 0x10000 else f"\\U{code:08x}")
+    return ch
+
+
+def _bounded(text: Any, limit: int, *, keep_newlines: bool = False,
+             flatten_ws: bool = False) -> tuple[str, int]:
+    """(escaped text of at most `limit` rendered chars, RAW chars left out)."""
+    raw = str(text if text is not None else "")
+    out, used = [], 0
+    for i, ch in enumerate(raw):
+        piece = _render_char(ch, keep_newlines, flatten_ws)
+        if used + len(piece) > limit:
+            return "".join(out), len(raw) - i
+        out.append(piece)
+        used += len(piece)
+    return "".join(out), 0
+
+
+def _escape(text: Any, limit: int = _FIELD_CHARS) -> str:
+    shown, left = _bounded(text, limit)
+    return shown + (f"… [+{left} chars not shown]" if left else "")
 
 
 def _excerpt(text: Any, limit: int, where: str) -> str:
-    """One line: whitespace collapsed, controls escaped, cut at `limit`, and the
-    cut stated against the description's real length."""
+    """One line: whitespace shown as spaces, controls escaped, cut at `limit`;
+    the cut states how many raw characters of how many it left out."""
     raw = str(text or "")
-    flat = _escape(" ".join(raw.split()))
-    if len(flat) <= limit:
-        return flat
-    return f"{flat[:limit]}… [excerpt of a {len(raw)}-char description: {where}]"
+    shown, left = _bounded(raw.strip(), limit, flatten_ws=True)
+    if not left:
+        return shown
+    return f"{shown}… [+{left} of {len(raw.strip())} chars: {where}]"
 
 
 def _lineage(s: dict[str, Any]) -> str:
@@ -410,15 +437,44 @@ def _lineage(s: dict[str, Any]) -> str:
     A lock count of 0 is shown: it is known, not missing (Codex 290a37ce C1)."""
     parts = []
     if s.get("parent_session_id"):
-        parts.append(f"parent {_escape(s['parent_session_id'])}")
+        parts.append(f"parent {_escape(s['parent_session_id'], 80)}")
     if s.get("branch"):
-        parts.append(f"branch {_escape(s['branch'])}")
+        parts.append(f"branch {_escape(s['branch'], 200)}")
     if s.get("last_commit"):
-        parts.append(f"last commit {_escape(str(s['last_commit'])[:12])} "
-                     f"at {_escape(s.get('last_commit_at'))}")
+        parts.append(f"last commit {_escape(str(s['last_commit'])[:12], 20)} "
+                     f"at {_escape(s.get('last_commit_at'), 40)}")
     if isinstance(s.get("lock_count"), int):
         parts.append(f"{s['lock_count']} lock(s)")
     return " · ".join(parts)
+
+
+def _board_entry(s: dict[str, Any]) -> list[str]:
+    idle = s.get("idle_seconds")
+    idle_txt = f"{int(idle // 60)}m" if isinstance(idle, (int, float)) else "?"
+    stale = " STALE" if s.get("is_stale") else ""
+    ticket = f" ticket #{s['ticket_id']}" if s.get("ticket_id") is not None else ""
+    labels = [f"idle {idle_txt}"]
+    if s.get("ticket_role"):
+        labels.append(_escape(s["ticket_role"], 40))
+    if s.get("is_delegated"):
+        labels.append("delegated")
+    elif s.get("developer") in external_reviewer.REVIEWERS:
+        labels.append("connector")
+    elif s.get("lifecycle_key"):
+        labels.append("interactive" if s.get("ticket_id") or s.get("scope") else "presence only")
+    block = [f"- {_escape(s.get('agent'), 120)} session {_escape(s.get('id'), 80)}{ticket} "
+             f"({', '.join(labels)}){stale}"]
+    lineage = _lineage(s)
+    if lineage:
+        block.append(f"  {lineage}")
+    block.append(f"  {_excerpt(s.get('description'), _DESC_EXCERPT_CHARS, 'get_session_details')}")
+    if s.get("scope"):
+        scope = [_escape(p, 200) for p in s["scope"]]
+        more = len(scope) - _SCOPE_SHOWN
+        block.append(f"  scope: {', '.join(scope[:_SCOPE_SHOWN])}"
+                     + (f" … [+{more} more: get_session_details]" if more > 0 else ""))
+    block.append("")
+    return block
 
 
 async def _team_status(c: httpx.AsyncClient, a: dict[str, Any]) -> list[TextContent]:
@@ -427,50 +483,29 @@ async def _team_status(c: httpx.AsyncClient, a: dict[str, Any]) -> list[TextCont
     rows = r.json()
     if not rows:
         return _text("No active sessions.")
+    rows = sorted(rows, key=lambda row: bool(row.get("is_stale")))
+    offset = int(a.get("offset") or 0)
     stale_count = sum(bool(s.get("is_stale")) for s in rows)
     out = [f"{len(rows) - stale_count} recent/active, {stale_count} stale session registration(s):", ""]
     used = sum(len(line) + 1 for line in out)
-    omitted: list[str] = []
-    for s in sorted(rows, key=lambda row: bool(row.get("is_stale"))):
-        if omitted:
-            omitted.append(str(s.get("id")))
-            continue
-        idle = s.get("idle_seconds")
-        idle_txt = f"{int(idle // 60)}m" if isinstance(idle, (int, float)) else "?"
-        stale = " STALE" if s.get("is_stale") else ""
-        ticket = f" ticket #{s['ticket_id']}" if s.get("ticket_id") is not None else ""
-        labels = [f"idle {idle_txt}"]
-        if s.get("ticket_role"):
-            labels.append(str(s["ticket_role"]))
-        if s.get("is_delegated"):
-            labels.append("delegated")
-        elif s.get("developer") in external_reviewer.REVIEWERS:
-            labels.append("connector")
-        elif s.get("lifecycle_key"):
-            labels.append("interactive" if s.get("ticket_id") or s.get("scope") else "presence only")
-        block = [f"- {_escape(s.get('agent'))} session {_escape(s.get('id'))}{ticket} "
-                 f"({', '.join(labels)}){stale}"]
-        lineage = _lineage(s)
-        if lineage:
-            block.append(f"  {lineage}")
-        block.append(f"  {_excerpt(s.get('description'), _DESC_EXCERPT_CHARS, 'get_session_details')}")
-        if s.get("scope"):
-            scope = [_escape(p) for p in s["scope"]]
-            more = len(scope) - _SCOPE_SHOWN
-            block.append(f"  scope: {', '.join(scope[:_SCOPE_SHOWN])}"
-                         + (f" … [+{more} more: get_session_details]" if more > 0 else ""))
-        block.append("")
+    shown = 0
+    for s in rows[offset:]:
+        block = _board_entry(s)
         size = sum(len(line) + 1 for line in block)
-        if used + size > _BOARD_BUDGET:
-            omitted.append(str(s.get("id")))
-            continue
+        if shown and used + size > _BOARD_BUDGET:
+            break
         out.extend(block)
         used += size
-    if omitted:
-        shown = ", ".join(_escape(i) for i in omitted[:_OMITTED_IDS_SHOWN])
-        rest = len(omitted) - _OMITTED_IDS_SHOWN
-        out.append(f"[{len(omitted)} more session(s) not shown (size limit); read each with "
-                   f"get_session_details: {shown}" + (f" … +{rest} more ids" if rest > 0 else "") + "]")
+        shown += 1
+    last = offset + shown
+    if offset or last < len(rows):
+        # Bounded pagination (#3841 P8, Codex 1c8f4985 Q2): which page this is,
+        # how many sessions are not on it, and how to read the next one.
+        page = (f"[sessions {offset + 1}-{last} of {len(rows)} shown"
+                if shown else f"[no sessions at offset {offset}; {len(rows)} in total")
+        nxt = (f"; {len(rows) - last} more: call team_status with offset={last}"
+               if last < len(rows) else "")
+        out.append(page + nxt + "]")
     return _text("\n".join(out))
 
 
@@ -493,17 +528,14 @@ async def _session_details(c: httpx.AsyncClient, a: dict[str, Any]) -> list[Text
         v = d.get(k)
         if v in (None, "", []):
             continue
-        if k == "description":
-            raw = str(v)
-            cut = raw[:_DETAIL_DESCRIPTION_CHARS]
-            note = (f"\n  [+{len(raw) - len(cut)} chars not shown]" if len(raw) > len(cut) else "")
-            lines.append(f"description: {_escape(cut, keep_newlines=True)}{note}")
-        elif k == "scope" and isinstance(v, list):
+        if k == "scope" and isinstance(v, list):
             more = len(v) - _DETAIL_SCOPE_SHOWN
-            lines.append("scope: " + ", ".join(_escape(p) for p in v[:_DETAIL_SCOPE_SHOWN])
+            lines.append("scope: " + ", ".join(_escape(p, 200) for p in v[:_DETAIL_SCOPE_SHOWN])
                          + (f" … [+{more} more patterns not shown]" if more > 0 else ""))
-        else:
-            lines.append(f"{k}: {_escape(v)}")
+            continue
+        limit = _DETAIL_FIELD_CHARS.get(k, _FIELD_CHARS)
+        shown, left = _bounded(v, limit, keep_newlines=k in _DETAIL_FIELD_CHARS)
+        lines.append(f"{k}: {shown}" + (f"\n  [+{left} chars not shown]" if left else ""))
     return _text("\n".join(lines))
 
 
