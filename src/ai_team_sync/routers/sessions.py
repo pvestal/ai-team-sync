@@ -2089,7 +2089,8 @@ def _idle_seconds(s: Session) -> float | None:
     lock/commit/decision), leaving out the server's own work-admission record."""
     def _aware(dt):
         return dt.replace(tzinfo=timezone.utc) if dt and dt.tzinfo is None else dt
-    times = [s.started_at, s.last_heartbeat]
+    # The pause is the holder acting, as the reaper counts it (Codex 459fc9f4 B2).
+    times = [s.started_at, s.last_heartbeat, getattr(s, "paused_at", None)]
     times += [x.created_at for x in (s.locks or [])]
     times += [x.created_at for x in (s.decisions or [])
               if getattr(x, "record_kind", "") != admission.ADMISSION_RECORD_KIND]
@@ -2170,16 +2171,29 @@ async def release_abandoned_session(session_id: str, body: AbandonedReleaseReque
         target = await _load_with_activity(db, session_id)
         try:
             idle = _releasable_or_refuse(target)
+            # The ruling is checked again against the row as it is now: a ticket
+            # assigned since the first check changes which ruling applies
+            # (Codex 459fc9f4 B1).
+            problem = release_ruling_problem(ruling, target, body.question_id)
+            if problem:
+                raise HTTPException(403, {"error": "no_operator_ruling",
+                                          "message": f"{problem}; nothing was released.",
+                                          "session_id": target.id})
         except HTTPException:
             await db.commit()  # ends the transaction only
             raise
         loaded_status, judged = target.status, target.last_heartbeat
+        judged_ticket, judged_pause = target.ticket_id, getattr(target, "paused_at", None)
         now = datetime.now(timezone.utc)
         flipped = await db.execute(
             update(Session)
             .where(Session.id == target.id, Session.status == loaded_status,
                    Session.last_heartbeat.is_(None) if judged is None
-                   else Session.last_heartbeat == judged)
+                   else Session.last_heartbeat == judged,
+                   Session.ticket_id.is_(None) if judged_ticket is None
+                   else Session.ticket_id == judged_ticket,
+                   Session.paused_at.is_(None) if judged_pause is None
+                   else Session.paused_at == judged_pause)
             .values(status="completed", completed_at=now, auto_completed=False)
             .execution_options(synchronize_session=False))
         if flipped.rowcount != 1:

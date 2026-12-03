@@ -390,3 +390,42 @@ async def test_a_pause_from_before_the_upgrade_starts_its_clock_at_the_upgrade(
     assert (await _row(db_session, sid)).paused_at is not None
     assert await auto_complete_stale_sessions(db_session) == 0
     assert (await _row(db_session, sid)).status == "paused"
+
+
+
+# ---- confirmation 459fc9f4: B1, B2 (fixed without a further round, operator cap) ----
+
+async def test_a_ticket_assigned_after_the_first_check_is_checked_again(client, db_session, monkeypatch):
+    """B1: a ticketless session given a ticket between the ruling check and the
+    guarded write is not released on the release-ticket ruling."""
+    made = await client.post("/api/sessions", json={
+        "developer": "pvestal", "agent": "claude-code:loose", "scope": [], "repo_root": ROOT,
+        "description": "no ticket"})
+    loose = made.json()["id"]
+    await _age(db_session, loose, days=2)
+    requester, req_tok = await _new(client, "claude-code:asker", role="reviewer")
+
+    async def ruling_then_adoption(question_id, token):
+        row = await db_session.get(Session, loose)
+        row.ticket_id = 3519                       # adopted onto a ticket meanwhile
+        await db_session.commit()
+        return _ruling(loose, tower_task_id=3844)
+    monkeypatch.setattr(sessions_router, "operator_release_ruling", ruling_then_adoption)
+    refused = await _release(client, loose, requester["id"], req_tok)
+    assert refused.status_code == 403, refused.text
+    assert "#3519" in refused.text
+    assert (await _row(db_session, loose)).status == "active"
+
+
+async def test_a_fresh_pause_blocks_a_release(client, db_session, echo, monkeypatch):
+    """B2: a pause one minute ago is activity, whatever the heartbeat says."""
+    monkeypatch.setattr(settings, "session_heartbeat_timeout_minutes", 10)
+    owner, tok = await _new(client, "claude-code:pauser", role="owner")
+    await _age(db_session, owner["id"], days=2)
+    assert (await client.patch(f"/api/sessions/{owner['id']}", json={"status": "paused"},
+                               headers=auth(tok))).status_code == 200
+    requester, req_tok = await _new(client, "claude-code:asker", role="reviewer")
+    echo.ruling = _ruling(owner["id"])
+    refused = await _release(client, owner["id"], requester["id"], req_tok)
+    assert refused.status_code == 409 and refused.json()["detail"]["error"] == "session_live"
+    assert (await _row(db_session, owner["id"])).status == "paused"
