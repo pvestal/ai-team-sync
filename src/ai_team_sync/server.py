@@ -18,7 +18,7 @@ from ai_team_sync.config import settings
 from ai_team_sync import external_reviewer
 from ai_team_sync.liveness import liveness_from_request
 from ai_team_sync.routers import restart_leases  # registers restart_leases on Base (#3580)
-from ai_team_sync.routers import sessions, locks, decisions, override_requests, git_status, websocket, dashboard, presence_ws, presence_http, restarts, workers, briefs, delegations, version, authority, file_activities, messages, observability
+from ai_team_sync.routers import sessions, locks, decisions, override_requests, git_status, websocket, dashboard, presence_ws, presence_http, restarts, workers, briefs, delegations, version, authority, file_activities, messages, observability, lifecycle
 
 
 @asynccontextmanager
@@ -80,6 +80,7 @@ def create_app() -> FastAPI:
     app.include_router(file_activities.router, prefix="/api")
     app.include_router(messages.router, prefix="/api")
     app.include_router(observability.router, prefix="/api")
+    app.include_router(lifecycle.router, prefix="/api")   # ticket coordination lifecycle (#3841 D)
 
     # Serve extension download
     project_root = Path(__file__).resolve().parent.parent.parent

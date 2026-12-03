@@ -259,7 +259,7 @@ _IN_PROCESS_TARGETING_TOOLS = frozenset({
     "log_decision", "pause_session", "resume_session", "extend_scope",
     "readdress_message", "message_status", "send_message", "message_inbox",
     "acknowledge_message", "delete_lock", "reconcile_delegation", "ask_operator",
-    "release_abandoned_session"})
+    "release_abandoned_session", "record_lifecycle"})
 
 
 from ai_team_sync.abandoned_release import (  # noqa: E402
@@ -1382,6 +1382,51 @@ async def list_tools() -> list[Tool]:
                               "default": 30},
                 },
             },
+        ),
+        Tool(
+            name="ticket_lifecycle",
+            description=(
+                "Read-only. A ticket's coordination lifecycle (#3841): assignment proposed, "
+                "message submitted/surfaced/acknowledged, assignment accepted, implementation "
+                "started/completed, independent review, release authorized, deployed, verified "
+                "live, operational acceptance. Each state shows its own evidence (time, who, "
+                "responsible session, revisions, source) or 'not recorded'; nothing is inferred."),
+            inputSchema={"type": "object", "properties": {
+                "ticket_id": {"type": "integer", "minimum": 1},
+                "work_item": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,79}$",
+                              "description": "One work item (e.g. slice-b); omit for all."}},
+                "required": ["ticket_id"]},
+        ),
+        Tool(
+            name="record_lifecycle",
+            description=(
+                "Record ONE lifecycle state for a ticket's work item, as the responsible session "
+                "(#3841). States: assignment_proposed (name the responsible), assignment_accepted, "
+                "implementation_started, implementation_completed (both: your own session on the "
+                "ticket, with revisions), release_authorized and operational_acceptance (cite the "
+                "operator ruling id Echo holds on the ticket), deployed (revisions + record_restart "
+                "ids), verified_live (revisions). Evidence is required: what proves it. Messages "
+                "and reviews are read from ATS's own records and are never recorded here. Never "
+                "record a state from session activity, acknowledgements, locks or tests alone."),
+            inputSchema={"type": "object", "properties": {
+                "ticket_id": {"type": "integer", "minimum": 1},
+                "state": {"type": "string", "enum": [
+                    "assignment_proposed", "assignment_accepted", "implementation_started",
+                    "implementation_completed", "release_authorized", "deployed",
+                    "verified_live", "operational_acceptance"]},
+                "work_item": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,79}$"},
+                "evidence": {"type": "string", "minLength": 1, "maxLength": 2000},
+                "revisions": {"type": "array", "maxItems": 10, "items": {"type": "object", "properties": {
+                    "repo": {"type": "string"}, "commit": {"type": "string", "pattern": "^[0-9a-f]{7,40}$"}},
+                    "required": ["repo", "commit"]}},
+                "responsible_session_id": {"type": "string"},
+                "responsible": {"type": "string", "maxLength": 200},
+                "operator_ruling_id": {"type": "string"},
+                "restart_ids": {"type": "array", "maxItems": 10, "items": {"type": "string"}},
+                "message_id": {"type": "string"},
+                "delegation_id": {"type": "string"},
+                "session_id": _OWN_SESSION_SCHEMA,
+            }, "required": ["ticket_id", "state", "work_item", "evidence"]},
         ),
         Tool(
             name="pre_commit_check",
@@ -3414,6 +3459,41 @@ async def _call_tool_impl(name: str, arguments: dict[str, Any]) -> list[TextCont
 
             # NEW TOOLS - Phase 3 (Nice to have)
 
+            elif name == "ticket_lifecycle":
+                from ai_team_sync import lifecycle as lc
+                params = {"work_item": arguments["work_item"]} if arguments.get("work_item") else {}
+                response = await client.get(
+                    f"{SERVER_URL}/api/tickets/{int(arguments['ticket_id'])}/lifecycle", params=params)
+                if response.status_code != 200:
+                    return [TextContent(type="text", text=f"❌ HTTP {response.status_code}: {response.text[:500]}")]
+                return [TextContent(type="text", text=lc.format_lifecycle(response.json()))]
+            elif name == "record_lifecycle":
+                refusal = await deny_mutation(client)
+                if refusal:
+                    return [TextContent(type="text", text=f"❌ {refusal}")]
+                token = _capability_for(active_session_id)
+                if not token:
+                    return [TextContent(type="text", text=_missing_capability(name, active_session_id))]
+                body = {k: arguments[k] for k in (
+                    "state", "work_item", "evidence", "revisions", "responsible_session_id",
+                    "responsible", "operator_ruling_id", "restart_ids", "message_id",
+                    "delegation_id") if arguments.get(k) not in (None, "", [])}
+                body["session_id"] = active_session_id
+                response = await client.post(
+                    f"{SERVER_URL}/api/tickets/{int(arguments['ticket_id'])}/lifecycle",
+                    json=body, headers={"X-ATS-Approval-Token": token})
+                if response.status_code == 201:
+                    e = response.json()
+                    return [TextContent(type="text", text=(
+                        f"✅ Recorded {e['label']} for ticket #{e['ticket_id']} work item "
+                        f"{e.get('work_item')} ({e.get('source')}, {e.get('at')})."))]
+                try:
+                    detail = response.json().get("detail")
+                except (ValueError, AttributeError):
+                    detail = response.text
+                if isinstance(detail, dict):
+                    detail = f"{detail.get('error')}: {detail.get('message')}"
+                return [TextContent(type="text", text=f"❌ Not recorded (HTTP {response.status_code}): {str(detail)[:500]}")]
             elif name == "get_decision_history":
                 if not active_session_id:
                     return [TextContent(type="text", text="❌ No active session.")]

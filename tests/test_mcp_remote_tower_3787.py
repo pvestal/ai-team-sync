@@ -153,7 +153,7 @@ async def test_every_tool_is_annotated_read_only(env):
         r = await http.post("/mcp", headers=_hdr(), content=json.dumps(
             {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
     tools = r.json()["result"]["tools"]
-    assert len(tools) == 21
+    assert len(tools) == 22  # + ticket_lifecycle (#3841 slice D)
     assert {"list_story_projects", "story_bible"} <= {t["name"] for t in tools}
     for t in tools:
         ann = t.get("annotations") or {}

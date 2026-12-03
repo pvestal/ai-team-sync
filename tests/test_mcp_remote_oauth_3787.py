@@ -229,7 +229,7 @@ async def test_full_flow_then_mcp_call_as_the_oauth_client(env, basic):
         assert t["token_type"] == "Bearer" and t["scope"] == oa.SCOPE and t["refresh_token"]
         lst = await mcp(c, t["access_token"])
         names = {tool["name"] for tool in lst.json()["result"]["tools"]}
-        assert lst.status_code == 200 and len(names) == 29
+        assert lst.status_code == 200 and len(names) == 30
         comparison_args = {"name": "production_capability_comparison", "arguments": {}}
         excerpt = await mcp(c, t["access_token"], "tools/call", comparison_args)
         assert not excerpt.json()["result"]["isError"]
@@ -496,7 +496,7 @@ async def test_claude_client_full_flow(env):
                                                "resource": oa.resource()})
         assert r.status_code == 200
         lst = await mcp(c, r.json()["access_token"])
-        assert len(lst.json()["result"]["tools"]) == 29
+        assert len(lst.json()["result"]["tools"]) == 30
         released = await mcp(c, r.json()["access_token"], "tools/call", {
             "name": "release_evidence", "arguments": {"unit": "anime-studio.service", "limit": 2},
         })

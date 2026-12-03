@@ -25,6 +25,7 @@ MUTATING_TOOLS = frozenset({
     "extend_scope", "delete_lock", "check_locks",  # check_locks may create a lock row
     "delegate", "reconcile_delegation",
     "log_decision", "record_restart", "ask_operator", "release_abandoned_session",
+    "record_lifecycle",
     "request_override", "respond_to_request",
     "send_message", "acknowledge_message", "readdress_message",
     # session-identity reads: they answer as "my" session, which a remote
@@ -36,7 +37,7 @@ MUTATING_TOOLS = frozenset({
 })
 ATS_READ_TOOLS = frozenset({
     "task_brief", "get_decision_history", "team_status",
-    "get_session_details", "list_all_locks", "ats_version",
+    "get_session_details", "list_all_locks", "ats_version", "ticket_lifecycle",
 })
 # #3787 Phase 1 Tower reads (remote_tower.py). Not stdio ats-mcp tools: they
 # exist only on this surface, so they are pinned here and in the #3787 suite.
@@ -76,6 +77,9 @@ class Recorder(httpx.AsyncBaseTransport):
             return httpx.Response(200, json=self.sessions)
         if path.startswith("/api/sessions/"):
             return httpx.Response(200, json={"id": "s1", "agent": "a"})
+        if path.endswith("/lifecycle"):
+            return httpx.Response(200, json={"ticket_id": 3841, "work_item": None,
+                                             "work_items": [], "states": [], "rule": "r"})
         return httpx.Response(200, json=[])
 
 
@@ -217,6 +221,7 @@ READ_CALLS = {
     "get_session_details": {"session_id": "s1"},
     "list_all_locks": {},
     "ats_version": {},
+    "ticket_lifecycle": {"ticket_id": 3841},
 }
 
 
@@ -344,6 +349,7 @@ PINNED_UPSTREAM = {
     ("GET", "ats", "/api/restarts"),
     ("GET", "ats", r"/api/delegations/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}"),
     ("GET", "ats", "/api/version"),
+    ("GET", "ats", "/api/tickets/[1-9][0-9]{0,9}/lifecycle"),
     # Echo's read-only task, health and story-bible routes.
     ("GET", "echo", "/api/tower-tasks/[1-9][0-9]{0,9}"),
     ("GET", "echo", "/health"),
@@ -370,6 +376,7 @@ EXPECTED_REQUESTS = {
     "get_session_details": [("GET", "127.0.0.1:8400", "/api/sessions/s1")],
     "list_all_locks": [("GET", "127.0.0.1:8400", "/api/locks")],
     "ats_version": [("GET", "127.0.0.1:8400", "/api/version")],
+    "ticket_lifecycle": [("GET", "127.0.0.1:8400", "/api/tickets/3841/lifecycle")],
 }
 
 

@@ -95,6 +95,7 @@ ATS_TOOL_NAMES = frozenset({
     "get_session_details",
     "list_all_locks",
     "ats_version",
+    "ticket_lifecycle",  # #3841 slice D
 })
 # #3787 Phase 1: Echo / Anime Studio / service-state reads (remote_tower.py).
 READONLY_TOOL_NAMES = ATS_TOOL_NAMES | tower.TOWER_TOOL_NAMES
@@ -115,6 +116,8 @@ UPSTREAM_ALLOWLIST: tuple[tuple[str, str, re.Pattern[str]], ...] = (
     ("GET", "ats", re.compile(r"/api/restarts")),
     ("GET", "ats", re.compile(r"/api/delegations/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")),
     ("GET", "ats", re.compile(r"/api/version")),
+    # #3841 slice D: a ticket's lifecycle view (routers/lifecycle.py GET; SELECT-only).
+    ("GET", "ats", re.compile(r"/api/tickets/[1-9][0-9]{0,9}/lifecycle")),
     # #3787: Echo's SELECT-only task envelope (tower_task_api.py) and /health.
     ("GET", "echo", re.compile(r"/api/tower-tasks/[1-9][0-9]{0,9}")),
     ("GET", "echo", re.compile(r"/health")),
@@ -279,6 +282,20 @@ _ATS_TOOLS: list[Tool] = [
                 "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 30},
             },
         },
+    ),
+    Tool(
+        name="ticket_lifecycle",
+        description=("Read-only. One ticket's coordination lifecycle (#3841): assignment proposed, "
+                     "message submitted/surfaced/acknowledged, assignment accepted, implementation "
+                     "started/completed, independent review, release authorized, deployed, "
+                     "verified live, operational acceptance. Each state shows its own evidence "
+                     "(time, who, responsible, revisions, source) or 'not recorded'; a state is "
+                     "never inferred from another, from activity, locks or tests."),
+        inputSchema={"type": "object", "properties": {
+            "ticket_id": {"type": "integer", "minimum": 1},
+            "work_item": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,79}$",
+                          "description": "One work item (e.g. slice-b); omit for all."}},
+            "required": ["ticket_id"]},
     ),
     Tool(
         name="team_status",
@@ -564,7 +581,22 @@ async def _version(c: httpx.AsyncClient, a: dict[str, Any]) -> list[TextContent]
     return _text("\n".join(lines))
 
 
+async def _ticket_lifecycle(c: httpx.AsyncClient, a: dict[str, Any]) -> list[TextContent]:
+    from ai_team_sync import lifecycle as lc
+    ticket = int(a.get("ticket_id") or 0)
+    if ticket < 1:
+        return _text("ticket_id must be a positive ticket number.")
+    item = a.get("work_item")
+    if item is not None and not lc.WORK_ITEM.match(str(item)):
+        return _text("work_item must be a lowercase slug (e.g. slice-b).")
+    r = await c.get(f"{ATS_URL}/api/tickets/{ticket}/lifecycle",
+                    params={"work_item": item} if item else None)
+    r.raise_for_status()
+    return _text(lc.format_lifecycle(r.json(), esc=lambda v: _escape(v, 400)))
+
+
 _HANDLERS = {
+    "ticket_lifecycle": _ticket_lifecycle,
     "task_brief": _task_brief,
     "get_decision_history": _decisions,
     "team_status": _team_status,
