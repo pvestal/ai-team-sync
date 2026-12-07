@@ -30,7 +30,6 @@ MAX_DEPTH = 8
 _PACKAGE = re.compile(r"[a-z0-9][a-z0-9_-]{0,79}")
 _COMPONENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,119}")
 _QUERY_DIR = re.compile(r"(?:[A-Za-z0-9_-]+[_-])?query[-_]results")
-_PRIVATE_QUERY_DIR = ("_work", "pass2_p1_query_results")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _BINARY_CONTROLS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -94,9 +93,13 @@ def _package(name: str):
         yield directory
 
 
+def _is_private_query_dir(parts: tuple[str, ...]) -> bool:
+    return len(parts) == 2 and parts[0] == "_work" and _QUERY_DIR.fullmatch(parts[1]) is not None
+
+
 def _file_class(parts: tuple[str, ...]) -> str | None:
     folders, name = parts[:-1], parts[-1]
-    if "_work" in folders and folders != _PRIVATE_QUERY_DIR:
+    if "_work" in folders and not _is_private_query_dir(folders):
         return None
     if name == "MANIFEST.json":
         return "manifest"
@@ -199,7 +202,7 @@ def _index(directory: int, prefix: tuple[str, ...], visited) -> list[dict]:
                 continue
             try:
                 if entry.is_dir(follow_symlinks=False):
-                    if "_work" not in parts or parts in ((_PRIVATE_QUERY_DIR[0],), _PRIVATE_QUERY_DIR):
+                    if "_work" not in parts or parts == ("_work",) or _is_private_query_dir(parts):
                         with _directory((entry.name,), directory) as child:
                             files.extend(_index(child, parts, visited))
                     continue

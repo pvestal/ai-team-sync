@@ -31,8 +31,8 @@ def read(path, **args):
     return evidence.read_file({"package": PACKAGE, "path": path, **args})
 
 
-def make_queries(root):
-    directory = root / QUERIES
+def make_queries(root, query_path=QUERIES):
+    directory = root / query_path
     directory.mkdir(parents=True)
     sql, tsv = b"SELECT count(*) FROM report;\n", b"count\n1\n"
     (directory / "daily.sql").write_bytes(sql)
@@ -114,25 +114,46 @@ def test_file_classes_refused(package, path):
     assert evidence.list_packages({})["packages"][0]["files"] == []
 
 
-def test_query_manifest_checks_and_provenance(package):
-    query_dir, row = make_queries(package)
+@pytest.mark.parametrize("query_path", [QUERIES, "_work/pass2_p2_query_results"])
+def test_query_manifest_checks_and_provenance(package, query_path):
+    query_dir, row = make_queries(package, query_path)
+    assert json.loads(read(f"{query_path}/MANIFEST.json")["text"]) == [row]
+    listed = evidence.list_packages({})["packages"][0]["files"]
+    assert [f["path"] for f in listed] == [f"{query_path}/{name}" for name in (
+        "MANIFEST.json", "daily.sql", "daily.tsv",
+    )]
     (query_dir / "unlisted.tsv").write_text("count\n1\n")
     for suffix, hash_field in (("sql", "query_sha256"), ("tsv", "result_sha256")):
-        page = read(f"{QUERIES}/daily.{suffix}")
+        page = read(f"{query_path}/daily.{suffix}")
         assert page["sha256"] == row[hash_field]
         assert page["query_provenance"] == {k: row[k] for k in ("query_sha256", "result_sha256", "executed_by")}
         assert page["text"].encode() == (query_dir / f"daily.{suffix}").read_bytes()
     with pytest.raises(BadArgument, match="EVIDENCE_MANIFEST_ENTRY_REQUIRED"):
-        read(f"{QUERIES}/unlisted.tsv")
+        read(f"{query_path}/unlisted.tsv")
     (query_dir / "daily.tsv").write_text("tampered\n")
     with pytest.raises(BadArgument, match="EVIDENCE_SHA256_MISMATCH"):
-        read(f"{QUERIES}/daily.tsv")
+        read(f"{query_path}/daily.tsv")
     listed = evidence.list_packages({})["packages"][0]["files"]
-    assert [f["path"] for f in listed] == [f"{QUERIES}/MANIFEST.json", f"{QUERIES}/daily.sql"]
+    assert [f["path"] for f in listed] == [f"{query_path}/MANIFEST.json", f"{query_path}/daily.sql"]
     assert listed[1]["query_provenance"]["query_sha256"] == row["query_sha256"]
     (query_dir / "daily.tsv").write_bytes(b"x" * (evidence.MAX_QUERY_BYTES + 1))
     with pytest.raises(BadArgument, match="EVIDENCE_FILE_TOO_LARGE"):
-        read(f"{QUERIES}/daily.tsv")
+        read(f"{query_path}/daily.tsv")
+
+
+@pytest.mark.parametrize("query_path", [
+    "_work/catalog",
+    "_work/pass2_p2_query_results_old",
+    "_work/catalog/pass2_p2_query_results",
+    "_work/pass2_p2_query_results/nested_query_results",
+    "nested/_work/pass2_p2_query_results",
+])
+def test_private_query_paths_refused_and_unindexed(package, query_path):
+    make_queries(package, query_path)
+    for name in ("MANIFEST.json", "daily.sql", "daily.tsv"):
+        with pytest.raises(BadArgument, match="EVIDENCE_CLASS_REFUSED"):
+            read(f"{query_path}/{name}")
+    assert evidence.list_packages({})["packages"][0]["files"] == []
 
 
 def test_paging_whole_file_hash_and_redaction(package):
