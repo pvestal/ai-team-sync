@@ -743,15 +743,15 @@ _BRIEF_TITLE = "TASK BRIEF — "
 
 
 def _short_echo(rendered: str, prompt: str = "") -> str:
-    """The brief's first line repeats the whole request; the agent already has it.
+    """The brief opens by repeating the whole request; the agent already has it.
 
-    A request of more than one line is repeated on as many lines as it has
-    (#3886). That block becomes one fixed line carrying its size and none of
-    its text. A one-line request keeps the first-line cut below."""
-    whole, lines = _BRIEF_TITLE + prompt, len(prompt.splitlines())
-    if lines > 1 and rendered.startswith(whole) and rendered[len(whole):][:1] in ("", "\n"):
-        return (f"{_BRIEF_TITLE}(prompt of {len(prompt)} chars on {lines} lines, "
-                "not repeated here)" + rendered[len(whole):])
+    The repeated request, on as many lines as it has, becomes one fixed line
+    carrying its length and none of its text (#3886). An empty request, or a
+    brief that does not open with the request, keeps the first-line cut below."""
+    whole = _BRIEF_TITLE + prompt
+    if prompt and rendered.startswith(whole):
+        return (f"{_BRIEF_TITLE}(prompt of {len(prompt)} chars, not repeated here)"
+                + rendered[len(whole):])
     first, sep, rest = rendered.partition("\n")
     if first.startswith("TASK BRIEF") and len(first) > 200:
         first = first[:199] + "…"
