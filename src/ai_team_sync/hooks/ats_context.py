@@ -739,32 +739,23 @@ def _priority_digest(packet: dict, repo_root: str = "", *, prompt: str = "") -> 
     return render(kept, dropped)
 
 
-_ECHO_CHARS = 160
 _BRIEF_TITLE = "TASK BRIEF — "
 
 
 def _short_echo(rendered: str, prompt: str = "") -> str:
-    """One line in place of the brief's echo of the request (#3886).
+    """The brief's first line repeats the whole request; the agent already has it.
 
-    The brief opens with its objective, which for this hook is the prompt the
-    agent is already reading, on as many lines as the prompt has. That block
-    becomes one line (the prompt's first _ECHO_CHARS characters with whitespace
-    collapsed, and its length) only when the line leaves text out and is
-    shorter than the block printed before; otherwise, and for a brief that does
-    not open with this prompt, the older first-line cut stands unchanged."""
+    A request of more than one line is repeated on as many lines as it has
+    (#3886). That block becomes one fixed line carrying its size and none of
+    its text. A one-line request keeps the first-line cut below."""
+    whole, lines = _BRIEF_TITLE + prompt, len(prompt.splitlines())
+    if lines > 1 and rendered.startswith(whole) and rendered[len(whole):][:1] in ("", "\n"):
+        return (f"{_BRIEF_TITLE}(prompt of {len(prompt)} chars on {lines} lines, "
+                "not repeated here)" + rendered[len(whole):])
     first, sep, rest = rendered.partition("\n")
     if first.startswith("TASK BRIEF") and len(first) > 200:
         first = first[:199] + "…"
-    before = first + sep + rest
-    whole = _BRIEF_TITLE + prompt
-    flat = " ".join(prompt.split())
-    if (len(flat) > _ECHO_CHARS and rendered.startswith(whole)
-            and rendered[len(whole):][:1] in ("", "\n")):
-        short = (f"{_BRIEF_TITLE}{flat[:_ECHO_CHARS].rstrip()} … "
-                 f"(prompt of {len(prompt)} chars, not repeated)" + rendered[len(whole):])
-        if len(short) < len(before):
-            return short
-    return before
+    return first + sep + rest
 
 
 def _within_budget(rendered: str, room: int) -> str:
