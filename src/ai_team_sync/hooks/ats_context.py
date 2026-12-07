@@ -413,7 +413,7 @@ async def resolve_prompt_context(
         "Echo is supplemental; Git/DB/live services verify mutable facts.\n\n"
     )
     digest = "\n".join(_priority_digest(packet, target.repo_root, prompt=prompt)) + "\n\n"
-    rendered = _within_budget(_short_echo(str(packet["rendered"]).strip()),
+    rendered = _within_budget(_short_echo(str(packet["rendered"]).strip(), prompt),
                               _BRIEF_BUDGET - len(header) - len(digest))
     return header + digest + rendered
 
@@ -739,8 +739,25 @@ def _priority_digest(packet: dict, repo_root: str = "", *, prompt: str = "") -> 
     return render(kept, dropped)
 
 
-def _short_echo(rendered: str) -> str:
-    """The brief's first line repeats the whole request; the agent already has it."""
+_ECHO_CHARS = 160
+_BRIEF_TITLE = "TASK BRIEF — "
+
+
+def _short_echo(rendered: str, prompt: str = "") -> str:
+    """One line in place of the brief's echo of the request (#3886).
+
+    The brief opens with its objective, which for this hook is the prompt the
+    agent is already reading, on as many lines as the prompt has. That whole
+    block becomes one line: the prompt's first _ECHO_CHARS characters with
+    whitespace collapsed, and its length. A brief that does not open with this
+    prompt keeps the older first-line cut below."""
+    whole = _BRIEF_TITLE + prompt
+    if prompt and rendered.startswith(whole) and rendered[len(whole):][:1] in ("", "\n"):
+        flat = " ".join(prompt.split())
+        shown, note = ((flat, "") if len(flat) <= _ECHO_CHARS
+                       else (flat[:_ECHO_CHARS].rstrip() + " …", ", not repeated"))
+        return (f"{_BRIEF_TITLE}{shown} (prompt of {len(prompt)} chars{note})"
+                + rendered[len(whole):])
     first, sep, rest = rendered.partition("\n")
     if first.startswith("TASK BRIEF") and len(first) > 200:
         first = first[:199] + "…"
