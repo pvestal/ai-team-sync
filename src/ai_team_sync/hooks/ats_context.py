@@ -747,21 +747,24 @@ def _short_echo(rendered: str, prompt: str = "") -> str:
     """One line in place of the brief's echo of the request (#3886).
 
     The brief opens with its objective, which for this hook is the prompt the
-    agent is already reading, on as many lines as the prompt has. A prompt
-    longer than _ECHO_CHARS, or of more than one line, becomes one line: its
-    first _ECHO_CHARS characters with whitespace collapsed, and its length. A
-    shorter one-line prompt, and a brief that does not open with this prompt,
-    are printed as before (the older first-line cut below)."""
-    whole = _BRIEF_TITLE + prompt
-    if ((len(prompt) > _ECHO_CHARS or len(prompt.splitlines()) > 1)
-            and rendered.startswith(whole) and rendered[len(whole):][:1] in ("", "\n")):
-        flat = " ".join(prompt.split())
-        return (f"{_BRIEF_TITLE}{flat[:_ECHO_CHARS].rstrip()} … "
-                f"(prompt of {len(prompt)} chars, not repeated)" + rendered[len(whole):])
+    agent is already reading, on as many lines as the prompt has. That block
+    becomes one line (the prompt's first _ECHO_CHARS characters with whitespace
+    collapsed, and its length) only when the line leaves text out and is
+    shorter than the block printed before; otherwise, and for a brief that does
+    not open with this prompt, the older first-line cut stands unchanged."""
     first, sep, rest = rendered.partition("\n")
     if first.startswith("TASK BRIEF") and len(first) > 200:
         first = first[:199] + "…"
-    return first + sep + rest
+    before = first + sep + rest
+    whole = _BRIEF_TITLE + prompt
+    flat = " ".join(prompt.split())
+    if (len(flat) > _ECHO_CHARS and rendered.startswith(whole)
+            and rendered[len(whole):][:1] in ("", "\n")):
+        short = (f"{_BRIEF_TITLE}{flat[:_ECHO_CHARS].rstrip()} … "
+                 f"(prompt of {len(prompt)} chars, not repeated)" + rendered[len(whole):])
+        if len(short) < len(before):
+            return short
+    return before
 
 
 def _within_budget(rendered: str, room: int) -> str:
