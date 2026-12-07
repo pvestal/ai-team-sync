@@ -55,6 +55,7 @@ from ai_team_sync.mcp import remote_oauth as _oauth
 from ai_team_sync.mcp import remote_comfy
 from ai_team_sync.mcp import remote_coordination
 from ai_team_sync.mcp import remote_diagnostics
+from ai_team_sync.mcp import remote_evidence_packages
 from ai_team_sync.mcp import remote_media_probe
 from ai_team_sync.mcp import remote_tower as tower
 from ai_team_sync import external_reviewer
@@ -340,7 +341,8 @@ TOOL_ARG_KEYS[remote_comfy.TOOL.name] = frozenset({"backend"})
 TOOL_SCHEMAS[remote_comfy.TOOL.name] = remote_comfy.TOOL.inputSchema
 for _tool in (remote_coordination.TOOL, remote_coordination.INBOX_TOOL, remote_coordination.ACK_TOOL,
               remote_diagnostics.TOOL,
-              remote_diagnostics.RELEASE_TOOL, remote_diagnostics.COMPARISON_TOOL, remote_media_probe.TOOL):
+              remote_diagnostics.RELEASE_TOOL, remote_diagnostics.COMPARISON_TOOL, remote_media_probe.TOOL,
+              *remote_evidence_packages.TOOLS):
     TOOL_ARG_KEYS[_tool.name] = frozenset(_tool.inputSchema["properties"])
     TOOL_SCHEMAS[_tool.name] = _tool.inputSchema
 
@@ -639,7 +641,7 @@ def build_server() -> Server:
         extra = ([remote_coordination.TOOL, remote_coordination.INBOX_TOOL, remote_coordination.ACK_TOOL,
                   remote_comfy.TOOL,
                   remote_diagnostics.TOOL, remote_diagnostics.RELEASE_TOOL,
-                  remote_diagnostics.COMPARISON_TOOL, remote_media_probe.TOOL]
+                  remote_diagnostics.COMPARISON_TOOL, remote_media_probe.TOOL, *remote_evidence_packages.TOOLS]
                  if _caller(server) in external_reviewer.REVIEWERS else [])
         return [*READONLY_TOOLS, *extra]
 
@@ -660,8 +662,9 @@ def build_server() -> Server:
         release = reviewer and name == remote_diagnostics.RELEASE_TOOL.name
         comparison = reviewer and name == remote_diagnostics.COMPARISON_TOOL.name
         media_probe = reviewer and name == remote_media_probe.TOOL.name
+        evidence_package = reviewer and name in remote_evidence_packages.HANDLERS
         listed = (name in READONLY_TOOL_NAMES or comfy or note or inbox or ack or logs or release
-                  or comparison or media_probe)
+                  or comparison or media_probe or evidence_package)
         a = arguments if isinstance(arguments, dict) else {}
         started = time.monotonic()
         entry: dict[str, Any] = {"client": client}
@@ -723,6 +726,8 @@ def build_server() -> Server:
                         result = await remote_diagnostics.production_comparison()
                     elif media_probe:
                         result = remote_media_probe.probe()
+                    elif evidence_package:
+                        result = await remote_evidence_packages.call(name, a)
                     else:
                         result = await _dispatch(c, name, a)
                 except UpstreamRefused as exc:

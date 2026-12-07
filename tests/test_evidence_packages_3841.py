@@ -1,0 +1,191 @@
+import base64
+import hashlib
+import json
+import os
+
+import pytest
+
+from ai_team_sync.mcp import remote_evidence_packages as evidence
+from ai_team_sync.mcp import remote_readonly as rr
+from ai_team_sync.mcp.remote_tower import BadArgument
+from tests.test_mcp_remote_oauth_3787 import BEARER, REDIRECT, code_for, env, mcp, serve, token
+
+PACKAGE = "rubric-extract-2026-12-06"
+QUERIES = "_work/pass2_p1_query_results"
+
+
+def digest(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+@pytest.fixture
+def package(monkeypatch, tmp_path):
+    monkeypatch.setattr(evidence, "ROOT", tmp_path)
+    monkeypatch.delenv(evidence.ALLOWLIST_ENV, raising=False)
+    root = tmp_path / PACKAGE
+    root.mkdir()
+    return root
+
+
+def read(path, **args):
+    return evidence.read_file({"package": PACKAGE, "path": path, **args})
+
+
+def make_queries(root):
+    directory = root / QUERIES
+    directory.mkdir(parents=True)
+    sql, tsv = b"SELECT count(*) FROM report;\n", b"count\n1\n"
+    (directory / "daily.sql").write_bytes(sql)
+    (directory / "daily.tsv").write_bytes(tsv)
+    row = {"name": "daily", "query_sha256": digest(sql), "result_sha256": digest(tsv),
+           "executed_by": "local reporter", "error": None}
+    (directory / "MANIFEST.json").write_text(json.dumps([row]))
+    return directory, row
+
+
+def test_index_allowlist_and_pagination(package, monkeypatch):
+    (package / "phase1.md").write_text("phase\n")
+    (package / "findings.md").write_text("findings\n")
+    (package / "MANIFEST.json").write_text("{}")
+    other = package.parent / "other"
+    other.mkdir()
+    (other / "private.md").write_text("private")
+    listing = evidence.list_packages({"limit": 1})
+    assert listing["next_offset"] == 1
+    [entry] = listing["packages"]
+    assert entry["package"] == PACKAGE and entry["total_bytes"] == 17
+    assert entry["files"] == [{"path": "MANIFEST.json", "bytes": 2,
+                               "sha256": digest(b"{}"), "mtime": read("MANIFEST.json")["mtime"],
+                               "file_class": "manifest"}]
+    page = evidence.list_packages({"offset": 1})
+    assert page["next_offset"] is None
+    assert [f["file_class"] for f in page["packages"][0]["files"]] == ["aggregate_findings", "phase_summary"]
+    with pytest.raises(BadArgument, match="EVIDENCE_PACKAGE_NOT_ALLOWED"):
+        evidence.read_file({"package": "other", "path": "private.md"})
+    monkeypatch.setenv(evidence.ALLOWLIST_ENV, "other")
+    assert [p["package"] for p in evidence.list_packages({})["packages"]] == ["other"]
+    monkeypatch.setenv(evidence.ALLOWLIST_ENV, "")
+    assert evidence.list_packages({})["packages"] == []
+
+
+@pytest.mark.parametrize("path", ["/outside.md", "../outside.md", "x/../inside.md", "./inside.md",
+                                   "x//inside.md", "x\\inside.md", "bad\x00.md", ".hidden.md"])
+def test_path_refusal(package, path):
+    with pytest.raises(BadArgument, match="EVIDENCE_INVALID_PATH"):
+        read(path)
+
+
+def test_symlinks_and_nonregular_files(package, monkeypatch):
+    outside = package.parent / "outside"
+    outside.mkdir()
+    (outside / "private.md").write_text("private")
+    (package / "linked.md").symlink_to(outside / "private.md")
+    (package / "linked-dir").symlink_to(outside, target_is_directory=True)
+    os.mkfifo(package / "pipe.md")
+    (package / "directory.md").mkdir()
+    before = len(os.listdir("/proc/self/fd"))
+    for path in ("linked.md", "linked-dir/private.md", "pipe.md", "directory.md"):
+        with pytest.raises(BadArgument, match="EVIDENCE_FILE_UNAVAILABLE"):
+            read(path)
+    assert len(os.listdir("/proc/self/fd")) == before
+    assert evidence.list_packages({})["packages"][0]["files"] == []
+    alias = package.parent / "alias"
+    alias.symlink_to(outside, target_is_directory=True)
+    monkeypatch.setenv(evidence.ALLOWLIST_ENV, "alias")
+    with pytest.raises(BadArgument, match="EVIDENCE_PACKAGE_UNAVAILABLE"):
+        evidence.read_file({"package": "alias", "path": "private.md"})
+    monkeypatch.delenv(evidence.ALLOWLIST_ENV)
+    root_link = package / "root-link"
+    root_link.symlink_to(package.parent, target_is_directory=True)
+    monkeypatch.setattr(evidence, "ROOT", root_link)
+    with pytest.raises(BadArgument, match="EVIDENCE_PACKAGE_UNAVAILABLE"):
+        read("phase1.md")
+
+
+@pytest.mark.parametrize("path", ["units.jsonl", "clip.mp4", "arbitrary.json", "daily.sql",
+                                   "_work/catalog/raw.tsv", "_work/catalog/raw.md",
+                                   "_work/private.md", f"{QUERIES}/extra.md"])
+def test_file_classes_refused(package, path):
+    target = package / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("withheld")
+    with pytest.raises(BadArgument, match="EVIDENCE_CLASS_REFUSED"):
+        read(path)
+    assert evidence.list_packages({})["packages"][0]["files"] == []
+
+
+def test_query_manifest_checks_and_provenance(package):
+    query_dir, row = make_queries(package)
+    (query_dir / "unlisted.tsv").write_text("count\n1\n")
+    for suffix, hash_field in (("sql", "query_sha256"), ("tsv", "result_sha256")):
+        page = read(f"{QUERIES}/daily.{suffix}")
+        assert page["sha256"] == row[hash_field]
+        assert page["query_provenance"] == {k: row[k] for k in ("query_sha256", "result_sha256", "executed_by")}
+        assert page["text"].encode() == (query_dir / f"daily.{suffix}").read_bytes()
+    with pytest.raises(BadArgument, match="EVIDENCE_MANIFEST_ENTRY_REQUIRED"):
+        read(f"{QUERIES}/unlisted.tsv")
+    (query_dir / "daily.tsv").write_text("tampered\n")
+    with pytest.raises(BadArgument, match="EVIDENCE_SHA256_MISMATCH"):
+        read(f"{QUERIES}/daily.tsv")
+    listed = evidence.list_packages({})["packages"][0]["files"]
+    assert [f["path"] for f in listed] == [f"{QUERIES}/MANIFEST.json", f"{QUERIES}/daily.sql"]
+    assert listed[1]["query_provenance"]["query_sha256"] == row["query_sha256"]
+    (query_dir / "daily.tsv").write_bytes(b"x" * (evidence.MAX_QUERY_BYTES + 1))
+    with pytest.raises(BadArgument, match="EVIDENCE_FILE_TOO_LARGE"):
+        read(f"{QUERIES}/daily.tsv")
+
+
+def test_paging_whole_file_hash_and_redaction(package):
+    raw = ("Aé\n" + "x" * 20 + "\nAuthorization: Bearer synthetic-example-secret\nend\n").encode()
+    (package / "phase1.md").write_bytes(raw)
+    chunks, offset = [], 0
+    while offset is not None:
+        page = read("phase1.md", offset=offset, limit=2)
+        assert page["sha256"] == digest(raw) and page["total_bytes"] == len(raw)
+        assert page["package"] == PACKAGE and page["path"] == "phase1.md" and page["mtime"]
+        chunk = (page["text"].encode() if page["encoding"] == "utf-8"
+                 else base64.b64decode(page["text"]))
+        assert page["byte_range"] == {"start": offset, "end_exclusive": offset + len(chunk)}
+        assert len(chunk) <= 2
+        chunks.append(chunk)
+        offset = page["next_offset"]
+    shown = b"".join(chunks)
+    assert shown.startswith("Aé\n".encode()) and shown.endswith(b"\nend\n")
+    assert b"<redacted>" in shown and b"synthetic" not in shown
+    assert page["served_total_bytes"] == len(shown)
+    with pytest.raises(BadArgument, match="limit must be an integer"):
+        read("phase1.md", limit=evidence.MAX_PAGE_BYTES + 1)
+    with pytest.raises(BadArgument, match="EVIDENCE_OFFSET_OUT_OF_RANGE"):
+        read("phase1.md", offset=len(shown) + 1)
+
+
+async def test_connector_identity_audit_and_response_bound(env, package):
+    (package / "phase1.md").write_text("\t" * evidence.MAX_PAGE_BYTES + "end")
+    async with serve(env) as client:
+        args = {"name": "read_evidence_file", "arguments": {"package": PACKAGE, "path": "phase1.md"}}
+        list_args = {"name": "list_evidence_packages", "arguments": {}}
+        unprivileged = await mcp(client, BEARER, "tools/list")
+        assert not {args["name"], list_args["name"]} & {t["name"] for t in unprivileged.json()["result"]["tools"]}
+        for request in (args, list_args):
+            denied = await mcp(client, BEARER, "tools/call", request)
+            assert denied.json()["result"]["isError"]
+        code, verifier = await code_for(client)
+        oauth = (await token(client, grant_type="authorization_code", code=code, code_verifier=verifier,
+                             redirect_uri=REDIRECT)).json()
+        identity = oauth["access_token"]
+        allowed = await mcp(client, identity, "tools/list")
+        tools = {t["name"]: t for t in allowed.json()["result"]["tools"]}
+        assert all(tools[n]["annotations"]["readOnlyHint"] for n in (args["name"], "list_evidence_packages"))
+        returned = (await mcp(client, identity, "tools/call", args)).json()["result"]
+        assert not returned["isError"]
+        wire_text = returned["content"][0]["text"]
+        assert len(wire_text) < rr.MAX_OUTPUT_CHARS
+        assert json.loads(wire_text)["next_offset"] == evidence.MAX_PAGE_BYTES
+        listed = (await mcp(client, identity, "tools/call", list_args)).json()["result"]
+        assert json.loads(listed["content"][0]["text"])["packages"][0]["package"] == PACKAGE
+    audit = [json.loads(line) for line in env["audit"].read_text().splitlines()]
+    assert any(row.get("tool") == "<unlisted>" and row["outcome"] == "refused" for row in audit)
+    for name in (args["name"], "list_evidence_packages"):
+        [entry] = [row for row in audit if row.get("tool") == name]
+        assert entry["client"] == "oauth:tower-chatgpt" and entry["outcome"] == "ok"
+    assert "phase1.md" not in env["audit"].read_text()
