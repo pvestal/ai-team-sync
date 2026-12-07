@@ -413,7 +413,11 @@ async def resolve_prompt_context(
         "Echo is supplemental; Git/DB/live services verify mutable facts.\n\n"
     )
     digest = "\n".join(_priority_digest(packet, target.repo_root, prompt=prompt)) + "\n\n"
-    rendered = _within_budget(_short_echo(str(packet["rendered"]).strip(), prompt),
+    # The renderer opens the brief with packet["objective"]; match on that exact
+    # value, so no transport or server normalisation of the prompt can leave the
+    # request echoed (#3886).
+    rendered = _within_budget(_short_echo(str(packet["rendered"]).strip(),
+                                          str(packet.get("objective") or prompt)),
                               _BRIEF_BUDGET - len(header) - len(digest))
     return header + digest + rendered
 

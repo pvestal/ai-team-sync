@@ -392,3 +392,16 @@ def test_a_blank_prompt_in_a_governed_repository_prints_mains_empty_objective(
     assert note == hook(prompt, PROJECT)
     assert _objective(note) == [TITLE] and "not repeated here" not in note
     assert "trigger: governed_cwd\n" in note and BODY in note
+
+
+def test_the_echoed_block_is_matched_on_the_servers_own_objective(hook):
+    """The renderer opens the brief with ``packet["objective"]``. The hook cuts
+    exactly that value, so a server that returns the objective in another form
+    than the prompt it was sent (normalised, re-encoded) still leaves no echo."""
+    prompt = "PROMPT_MARK first line\nPROMPT_MARK second line"
+    served = "SERVED_MARK first line\r\nSERVED_MARK second line with trailing space "
+
+    note = hook(prompt, PROJECT, objective=served)
+
+    assert _objective(note) == [f"{TITLE}(prompt of {len(served)} chars, not repeated here)"]
+    assert "SERVED_MARK" not in note and "PROMPT_MARK" not in note
