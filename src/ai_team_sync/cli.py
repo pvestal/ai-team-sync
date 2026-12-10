@@ -97,6 +97,10 @@ def _handoff_child_locks(server: str, child_id: str, parent_session: str,
     reviews and usually commits the child's work, would otherwise have to
     re-take them afterwards, with the files unclaimed in between.
 
+    The server moves locks only between sessions with IDENTICAL stored anchors,
+    so a child launched with --repo <linked worktree> under a parent anchored to
+    the main checkout is refused here, and says so.
+
     (locks now held by the parent, problem). A problem never stops
     finalization: the child is then completed as before and its locks released."""
     try:

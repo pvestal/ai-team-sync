@@ -400,14 +400,16 @@ child's commit is recorded against the child.
 **Moving a claim.** `ats lock transfer` / MCP `transfer_locks` /
 `POST /api/locks/transfer` re-point lock rows from one session to another in one
 transaction, authorized by the giver's capability, between sessions of one OS
-account anchored to one repository. A lock is placed by its holder's stored
-anchor, so the receiver's anchor must be the same string, or the main checkout
-of the linked worktree the giver is anchored to (a delegated child handing back
-to its parent); a receiver anchored to a linked-worktree path is refused, because
-committers ask about the main checkout and would no longer see the lock. The path
-is held by one of the two at every moment. Completing a session and re-taking its locks elsewhere leaves it held by
+account with IDENTICAL stored anchors. A lock is placed by its holder's stored
+anchor and answers callers that ask with that anchor, so a session anchored to a
+linked-worktree path (a delegated child launched with `--repo <worktree>`) and
+one anchored to that project's main checkout cannot hand locks to each other in
+either direction: one side or the other would stop being answered. The path is
+held by one of the two at every moment. Completing a session and re-taking its locks elsewhere leaves it held by
 neither in between. `ats delegate` hands a finished IMPLEMENT child's locks to its
-parent this way before completing the child.
+parent this way before completing the child, when both are anchored alike
+(launch the child with `--repo <main checkout>`); otherwise it prints why not and
+completes the child as before.
 
 **Completion.** Completing a session releases that session's locks and no
 others. Hand over first what another session still needs.

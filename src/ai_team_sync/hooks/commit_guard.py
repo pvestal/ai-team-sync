@@ -466,8 +466,8 @@ def checkout_state(pointer: str) -> str:
     account's private directory) is 'unknown', never 'gone': treating
     "cannot see" as "missing" is exactly how `git worktree prune` deleted three
     live registrations on 2026-12-10 (review 44eef7d0, maintenance finding)."""
-    if not pointer:
-        return CHECKOUT_UNKNOWN
+    if not pointer or not os.path.isabs(pointer):
+        return CHECKOUT_UNKNOWN  # a relative path proves nothing from here
     try:
         os.lstat(pointer)
         return CHECKOUT_LIVE
@@ -521,6 +521,11 @@ def maintenance_blockers(common_dir: str | os.PathLike) -> list[tuple[str, str, 
         checkout, state = "", CHECKOUT_UNKNOWN
         try:
             pointer = Path(entry.path, "gitdir").read_text().strip()
+            if pointer and not os.path.isabs(pointer):
+                # git resolves a RELATIVE backlink from the registration
+                # directory itself (worktree.useRelativePaths), never from the
+                # working directory of whoever reads it (confirmation bfb28337).
+                pointer = os.path.normpath(os.path.join(entry.path, pointer))
             checkout = os.path.dirname(pointer) if pointer else ""
             state = checkout_state(pointer)
         except OSError:

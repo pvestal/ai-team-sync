@@ -39,6 +39,15 @@ pipx install --force '.[console]' >/dev/null
 # bin/python resolves to the same base interpreter. Every runtime, the pipx one
 # included, must then report this commit.
 PIPX_PYTHON="${HOME}/.local/share/pipx/venvs/ai-team-sync/bin/python"
+# The pipx install is checked on its own, whether or not any hook runner uses
+# it: the hooks may all be on a shared venv, and then the list below never
+# names it (confirmation bfb28337).
+PIPX_GOT="$("${PIPX_PYTHON}" -c 'from ai_team_sync import build_info; print(build_info.identity("pipx")["commit"])')"
+if [ "${PIPX_GOT}" != "${COMMIT}" ]; then
+  echo "ERROR: the pipx install ${PIPX_PYTHON} reports build ${PIPX_GOT}, expected ${COMMIT}." >&2
+  exit 1
+fi
+echo "pipx install -> ${PIPX_GOT}"
 "${PIPX_PYTHON}" -m ai_team_sync.git_hook_install --runtimes | while IFS=$'\t' read -r HOOK_PYTHON USED_BY KIND; do
   [ -n "${HOOK_PYTHON}" ] || continue
   case "${KIND}" in

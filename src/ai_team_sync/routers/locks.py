@@ -290,10 +290,11 @@ async def transfer_locks(body: LockTransfer, request: Request,
       as completing does; same OS account for both sessions (#2741);
     * giver active or paused; receiver ACTIVE (a claim is handed to a live
       session, not parked on one that is not working);
-    * same stored repository anchor, or a linked-worktree giver handing to a
-      receiver anchored to that project's main checkout; never the reverse,
-      and never into another repository: a lock is placed by its holder's
-      anchor, and that is where the guards look for it;
+    * IDENTICAL stored repository anchors: a lock is placed by its holder's
+      anchor and answers callers that ask with it, so a session anchored to a
+      linked-worktree path and one anchored to that project's main checkout
+      cannot hand locks to each other in either direction, and nothing is
+      ever carried into another repository;
     * authority-bearing rows (an identity-bound session's creation-time
       claims) are not transferable: asked for by pattern, the whole call is
       refused; with no patterns, they are left with the giver and reported;
@@ -343,40 +344,43 @@ async def transfer_locks(body: LockTransfer, request: Request,
                 session_id=receiver.id)
         giver_root, receiver_root = _roots()
         # A lock is PLACED by its holder's stored root: every reader puts the
-        # relative pattern under that exact string. So the receiver's stored
-        # root must place the pattern where the giver's did, or somewhere that
-        # protects at least as much:
-        #   * identical stored roots                         -> same placement;
-        #   * giver anchored to a LINKED WORKTREE, receiver to that project's
-        #     main checkout (a delegated child handing back to its parent)
-        #                                                     -> placed under the
-        #     main checkout, which is where committers ask;
-        #   * anything else, including main checkout -> linked worktree, is
-        #     refused: the guard asks with the main checkout as root and would
-        #     no longer see the lock (review 44eef7d0, finding 1).
+        # relative pattern under that exact string, and a caller is answered for
+        # the root IT asks with. Moving a row between two different stored roots
+        # therefore always changes who the lock answers to:
+        #   * main checkout -> linked-worktree anchor: the commit guard, which
+        #     asks about the main checkout, stops seeing it (review 44eef7d0);
+        #   * linked-worktree anchor -> main checkout: a caller asking with the
+        #     linked worktree as its root, blocked until then, is cleared
+        #     (confirmation bfb28337).
+        # So a transfer needs IDENTICAL stored roots. Two sessions of one
+        # project anchored differently (one to a linked-worktree path, as a
+        # delegated child launched with --repo <worktree> is) are refused, and
+        # told which anchor each has.
         if giver_root != receiver_root:
             giver_main = shared_repo_root(giver_root) if giver_root else ""
             receiver_main = shared_repo_root(receiver_root) if receiver_root else ""
-            upward = bool(giver_root) and giver_main == receiver_root
-            if not upward:
-                if receiver_root and receiver_main != receiver_root \
-                        and receiver_main == (giver_main or giver_root):
-                    raise _transfer_refusal(
-                        409, "receiver_anchored_to_linked_worktree",
-                        f"session {receiver.id} is anchored to the linked worktree "
-                        f"{receiver_root}, not to its repository {receiver_main}. A lock "
-                        f"is placed by its holder's anchor, and committers ask about "
-                        f"{receiver_main}: carried there the lock would stop protecting "
-                        f"the file. Transfer to a session anchored to {receiver_main}",
-                        from_repo_root=giver_root, to_repo_root=receiver_root)
+            if giver_root and receiver_root and giver_main == receiver_main:
+                odd = receiver if receiver_main != receiver_root else giver
+                odd_root = receiver_root if odd is receiver else giver_root
                 raise _transfer_refusal(
-                    409, "different_repository",
-                    f"session {giver.id} is anchored to {giver_root or '<unanchored>'} and "
-                    f"session {receiver.id} to {receiver_root or '<unanchored>'}. A lock "
-                    f"pattern is relative to its session's repository, so it cannot be "
-                    f"carried into another one; transfer to a session anchored to "
-                    f"{giver_main or giver_root or 'the same (unanchored) scope'}",
+                    409, ("receiver_anchored_to_linked_worktree" if odd is receiver
+                          else "giver_anchored_to_linked_worktree"),
+                    f"session {odd.id} is anchored to the linked worktree {odd_root}, the "
+                    f"other session to its repository {giver_main}. A lock is placed by "
+                    f"its holder's anchor and answers callers that ask with that anchor, so "
+                    f"moving it between the two would stop it protecting the file from one "
+                    f"side or the other. Nothing was transferred. Transfer between sessions "
+                    f"that are both anchored to {giver_main} (start_session with repo_root "
+                    f"{giver_main}; `ats session start` anchors there from any worktree)",
                     from_repo_root=giver_root, to_repo_root=receiver_root)
+            raise _transfer_refusal(
+                409, "different_repository",
+                f"session {giver.id} is anchored to {giver_root or '<unanchored>'} and "
+                f"session {receiver.id} to {receiver_root or '<unanchored>'}. A lock "
+                f"pattern is relative to its session's repository, so it cannot be "
+                f"carried into another one; transfer to a session anchored to "
+                f"{giver_root or 'the same (unanchored) scope'}",
+                from_repo_root=giver_root, to_repo_root=receiver_root)
 
         now = datetime.now(timezone.utc)
         rows = (await db.execute(

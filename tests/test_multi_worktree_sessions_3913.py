@@ -581,13 +581,15 @@ def test_an_interrupted_session_does_not_take_back_a_path_another_session_claime
 
 # --- delegation ------------------------------------------------------------------------
 
-def _delegated_child(world, rest, parent, wt, scope):
-    """An IMPLEMENT delegation launched in a linked worktree, and its child's
-    environment as `ats delegate` gives it: no Claude session, its own
-    capability file, ATS_DELEGATION set."""
+def _delegated_child(world, rest, parent, wt, scope, anchor="worktree"):
+    """An IMPLEMENT delegation and its child's environment as `ats delegate`
+    gives it: no Claude session, its own capability file, ATS_DELEGATION set.
+    anchor="worktree": launched with --repo <linked worktree>, so the child is
+    anchored to that path; anchor="main": launched with --repo <main checkout>."""
     import json
 
-    worktree = os.path.realpath(world.worktrees[wt])
+    worktree = (os.path.realpath(world.worktrees[wt]) if anchor == "worktree"
+                else world.repos[wt.split("-")[0]])
     made = world.client.post("/api/delegations", json={
         "parent_session_id": parent, "delegated_worker": "codex", "mode": "IMPLEMENT",
         "repo_root": worktree, "scope": list(scope), "objective": "implement",
@@ -634,7 +636,7 @@ def test_a_finished_child_hands_its_locks_to_the_parent_which_then_commits(world
 
     rest = Rest(world)
     parent = world.start(world.worktrees["echo-wt1"], "src/a.py")
-    child, _env = _delegated_child(world, rest, parent, "echo-wt2", ["src/b.py"])
+    child, _env = _delegated_child(world, rest, parent, "echo-wt2", ["src/b.py"], anchor="main")
     moved, problem = cli._handoff_child_locks(world.url, child, parent, rest.tokens[child])
     assert (moved, problem) == (1, "")
     assert world.locks(parent) == ["src/a.py", "src/b.py"] and world.locks(child) == []
@@ -1035,22 +1037,55 @@ def test_transfer_from_the_main_checkout_to_a_worktree_anchored_session_is_refus
     assert refused.returncode != 0 and "REFUSED" in refused.stderr and giver in refused.stderr
 
 
-def test_after_a_worktree_anchored_child_hands_to_its_parent_a_third_committer_is_blocked(world):
-    """Finding 1, the allowed direction: linked-worktree giver -> receiver
-    anchored to that project's main checkout. The lock ends up placed under the
-    main checkout, and a third session's commit of the file is refused."""
+def _precommit(world, root, path, session_id=""):
+    """The advisory check an agent can ask before committing, with the root IT
+    works in (the route the confirmation review used)."""
+    done = world.client.post("/api/git/pre-commit-check", json={
+        "staged_files": [path], "repo_root": root, "session_id": session_id})
+    assert done.status_code == 200, done.text
+    return done.json()["can_proceed"]
+
+
+def test_a_worktree_anchored_child_cannot_hand_locks_to_a_main_anchored_parent(world):
+    """Confirmation bfb28337, finding 1. The child's lock answers a caller that
+    asks with the linked worktree as its root. Re-placed under the main checkout
+    it would stop answering that caller, so this direction is refused too: the
+    caller is blocked before the attempt and still blocked after it, and the
+    lock has not moved."""
     from ai_team_sync import cli
 
     rest = Rest(world)
-    parent = world.start(world.worktrees["echo-wt1"], "src/a.py")
-    child, _env = _delegated_child(world, rest, parent, "echo-wt2", ["src/b.py"])
-    assert world.session(child)["repo_root"] == os.path.realpath(world.worktrees["echo-wt2"])
-    assert cli._handoff_child_locks(world.url, child, parent, rest.tokens[child]) == (1, "")
-    held = rest.lock_rows(parent)["src/b.py"]
-    assert held["repo_root"] == world.repos["echo"]
-    world.start(world.worktrees["studio-wt1"], "src/a.py", cid=CID_OTHER)   # a session of its own
-    refused = world.edit_commit("echo-wt2", "src/b.py", cid=CID_OTHER)
-    assert refused.returncode != 0 and "REFUSED" in refused.stderr, refused.stderr
+    worktree = os.path.realpath(world.worktrees["echo-wt2"])
+    parent = rest.session("claude-code:cccccccc", "echo", ["src/a.py"])
+    child = rest.session("codex:delegate", worktree, ["src/b.py"], lock_mode="exclusive")
+    third = rest.session("claude-code:dddddddd", worktree)
+    assert _precommit(world, worktree, "src/b.py", third) is False
+    moved, problem = cli._handoff_child_locks(world.url, child, parent, rest.tokens[child])
+    assert moved == 0 and "HTTP 409" in problem and "linked worktree" in problem
+    refused = rest.transfer(child, parent, ["src/b.py"])
+    assert refused.status_code == 409
+    assert refused.json()["detail"]["error"] == "giver_anchored_to_linked_worktree"
+    assert world.repos["echo"] in refused.json()["detail"]["message"]
+    assert sorted(rest.lock_rows(child)) == ["src/b.py"]
+    assert sorted(rest.lock_rows(parent)) == ["src/a.py"]
+    assert _precommit(world, worktree, "src/b.py", third) is False
+
+
+def test_a_transfer_between_identically_anchored_sessions_keeps_every_caller_blocked(world):
+    """What a transfer may do: between two sessions with the same stored
+    anchor, a third caller is refused before and after, whichever root it asks
+    with that reaches the lock at all."""
+    rest = Rest(world)
+    giver = rest.session("claude-code:aaaaaaaa", "echo", ["src/shared.py"], lock_mode="exclusive")
+    receiver = rest.session("claude-code:bbbbbbbb", "echo")
+    third = rest.session("claude-code:dddddddd", "echo")
+    before = _precommit(world, world.repos["echo"], "src/shared.py", third)
+    assert rest.transfer(giver, receiver, ["src/shared.py"]).status_code == 200
+    after = _precommit(world, world.repos["echo"], "src/shared.py", third)
+    assert (before, after) == (False, False)
+    world.start(world.worktrees["echo-wt1"], "src/a.py", cid=CID_OTHER)
+    refused = world.edit_commit("echo-wt1", "src/shared.py", cid=CID_OTHER)
+    assert refused.returncode != 0 and "REFUSED" in refused.stderr and receiver in refused.stderr
 
 
 def test_lock_add_refuses_the_shared_pointer_of_another_client(world):
@@ -1126,6 +1161,45 @@ def test_a_checkout_this_account_cannot_see_is_never_a_deletion_candidate(tmp_pa
     assert "NOT a deletion candidate (hidden)" in note
 
 
+def test_a_relative_backlink_is_resolved_from_the_registration_not_from_the_callers_directory(
+        tmp_path, monkeypatch):
+    """Confirmation bfb28337, finding 4. git resolves a relative `gitdir`
+    backlink from the registration directory. Read from the hook's working
+    directory instead, a live checkout looked gone and was named for deletion."""
+    from ai_team_sync.hooks import commit_guard as cg
+
+    common = tmp_path / "repo" / ".git"
+    checkout = tmp_path / "wts" / "live-relative"
+    checkout.mkdir(parents=True)
+    (checkout / ".git").write_text("gitdir: x\n")
+    admin = common / "worktrees" / "live-relative"
+    admin.mkdir(parents=True)
+    relative = os.path.relpath(checkout / ".git", admin)
+    assert not os.path.isabs(relative)
+    (admin / "gitdir").write_text(relative + "\n")
+    gone = common / "worktrees" / "gone-relative"
+    gone.mkdir()
+    (gone / "gitdir").write_text(os.path.relpath(tmp_path / "wts" / "absent" / ".git", gone) + "\n")
+    elsewhere = tmp_path / "somewhere" / "else"
+    elsewhere.mkdir(parents=True)
+    monkeypatch.chdir(elsewhere)                 # the hook's cwd is not the registration
+    assert not os.path.lexists(relative)         # ...from where the backlink does not resolve
+    os.chmod(admin, 0o555)
+    os.chmod(gone, 0o555)
+    try:
+        blockers = cg.maintenance_blockers(common)
+        note = cg.maintenance_note("abcdef1234", str(common), str(tmp_path / "repo"), blockers)
+    finally:
+        os.chmod(admin, 0o755)
+        os.chmod(gone, 0o755)
+    assert [(b[0], b[3]) for b in blockers] == [("gone-relative", "gone"),
+                                                ("live-relative", "live")]
+    assert blockers[1][2] == str(checkout)
+    deletion = next(line for line in note.splitlines() if "deletes exactly" in line)
+    assert deletion.rstrip().endswith(": gone-relative")
+    assert cg.checkout_state("relative/path/.git") == "unknown"
+
+
 def test_runtime_kind_tells_two_virtualenvs_apart_although_they_share_one_executable(tmp_path):
     """Finding on claim g. Every venv's bin/python resolves to the same base
     interpreter; the environment is its sys.prefix."""
@@ -1144,7 +1218,8 @@ def test_runtime_kind_tells_two_virtualenvs_apart_although_they_share_one_execut
     assert kinds.stdout.split() == ["same", "separate", "missing"]
 
 
-def _deploy_hook_step(tmp_path, hook_reports, kind="separate"):
+def _deploy_hook_step(tmp_path, hook_reports, kind="separate", pipx_reports="abc1234",
+                      listed=True):
     """The git-hook-runtime step of scripts/deploy.sh, run as deploy.sh runs it
     (set -euo pipefail), against stand-in interpreters."""
     text = (ROOT / "scripts" / "deploy.sh").read_text()
@@ -1157,8 +1232,9 @@ def _deploy_hook_step(tmp_path, hook_reports, kind="separate"):
     log = tmp_path / "hook-calls.log"
     hook.write_text(f"#!/bin/sh\necho \"$*\" >> {log}\n"
                     f"case \"$1\" in -c) echo {hook_reports} ;; esac\n")
+    runtimes = f"printf '%s\\t%s\\t%s\\n' {hook} /opt/a,/opt/b {kind}" if listed else ":"
     (pipx / "python").write_text(
-        f"#!/bin/sh\nprintf '%s\\t%s\\t%s\\n' {hook} /opt/a,/opt/b {kind}\n")
+        f"#!/bin/sh\ncase \"$1\" in -c) echo {pipx_reports} ;; *) {runtimes} ;; esac\n")
     for script in (hook, pipx / "python"):
         script.chmod(0o755)
     done = subprocess.run(
@@ -1182,3 +1258,17 @@ def test_deploy_reinstalls_a_separate_runtime_and_verifies_the_pipx_one_too(tmp_
     assert same.returncode != 0 and "pip install" not in calls      # verified, not reinstalled
     missing, _ = _deploy_hook_step(tmp_path / "missing", hook_reports="abc1234", kind="missing")
     assert missing.returncode != 0 and "cannot be executed" in missing.stderr
+
+
+def test_deploy_stops_when_the_pipx_install_itself_is_stale(tmp_path):
+    """Confirmation bfb28337, finding 5. The hooks are all on the shared venv
+    and it is current; the pipx install is stale. Deploy must not continue,
+    and must not continue either when no hook runtime is listed at all."""
+    done, _ = _deploy_hook_step(tmp_path, hook_reports="abc1234", pipx_reports="stale-pipx")
+    assert done.returncode != 0 and "REACHED-NEXT-STEP" not in done.stdout
+    assert "pipx install" in done.stderr and "reports build stale-pipx, expected abc1234" in done.stderr
+    none, _ = _deploy_hook_step(tmp_path / "none", hook_reports="abc1234",
+                                pipx_reports="stale-pipx", listed=False)
+    assert none.returncode != 0 and "REACHED-NEXT-STEP" not in none.stdout
+    ok, _ = _deploy_hook_step(tmp_path / "ok", hook_reports="abc1234", listed=False)
+    assert ok.returncode == 0 and "pipx install -> abc1234" in ok.stdout
