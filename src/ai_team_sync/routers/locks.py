@@ -469,8 +469,11 @@ async def _move_locks(db: AsyncSession, body: LockTransfer, request: Request) ->
                 merged.append({"pattern": row.pattern, "mode": row.mode, "kept_lock_id": kept.id})
                 await db.delete(row)
 
-    # Declared scope follows the locks, so the board shows who holds what.
     moved = [t["pattern"] for t in transferred] + [m["pattern"] for m in merged]
+    if moved:
+        receiver.remember_lock_placement_roots(*giver.lock_placement_roots())
+
+    # Declared scope follows the locks, so the board shows who holds what.
     moved_lanes = {lane_key(p, giver_root) for p in moved}
     try:
         giver_scope = [p for p in (json.loads(giver.scope) if giver.scope else [])

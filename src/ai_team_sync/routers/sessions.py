@@ -522,13 +522,12 @@ def anchor_reader():
     * covered(queries, pattern, lock_root, owner): the as-given pairing first,
       exactly as before. Then, for a holder that is NOT identity-bound, every
       query form against the lock as stored and against the lock under its
-      main checkout (a row stored under a worktree path before stored_anchor).
+      main checkout (a row stored under a worktree path before stored_anchor)
+      and under every original root remembered by the holder. Remembered
+      roots are placed lexically even if the checkout no longer exists.
 
-    That only ADDS coverage: the as-given pairing is always tried, so whatever
-    answered before still answers. An identity-bound holder's lock is judged by
-    the as-given pairing alone, exactly as before this change: its anchor is
-    its isolated worktree on purpose (#2741), and what it blocks elsewhere is
-    decided by the authority checks, not by these readers."""
+    An identity-bound holder's lock uses only the as-given pairing. Its
+    isolated worktree anchor is part of its authority (#2741)."""
     from ai_team_sync.git_utils import resolve_repo_roots
     from ai_team_sync.scope_paths import reader_covers, reader_lock, reader_query
 
@@ -572,6 +571,8 @@ def anchor_reader():
         forms = [as_stored]
         if mapped(lock_root) != lock_root:
             forms.append(reader_lock(pattern, mapped(lock_root)))
+        if owner is not None:
+            forms.extend(reader_lock(pattern, root) for root in owner.lock_placement_roots())
         return any(reader_covers(q, f) for q in queries for f in forms)
 
     return query_forms, covered
@@ -1215,11 +1216,15 @@ def _refuse_reanchor_with_live_locks(session: Session, body: SessionUpdate) -> N
         raise HTTPException(409, detail=detail)
 
 
+def _same_anchor(left: str | None, right: str | None) -> bool:
+    return (left or "").rstrip("/") == (right or "").rstrip("/")
+
+
 def _reanchor_refusal(session: Session, rows, new_root: str) -> dict | None:
     """The 409 detail refusing to move `session` (holding lock `rows`) to
     `new_root`, or None when the move re-points nothing (#3581, #2808)."""
     new_root = (new_root or "").rstrip("/")
-    if new_root == (session.repo_root or "").rstrip("/"):
+    if _same_anchor(new_root, session.repo_root):
         return None
     held = sorted(_live_patterns_of(session, rows))
     dormant = sorted({canonical_pattern(lk.pattern) for lk in rows} - set(held))
@@ -1362,13 +1367,17 @@ async def create_session(body: SessionCreate, request: Request, response: Respon
     # 'dir/**' subtrees. Ambiguity is refused here, not interpreted later.
     bound = bound_uid is not None
     scope = list(body.scope)
-    if not bound:
+    supplied_root = body.repo_root
+    repo_root = supplied_root
+    same_adoption_root = (lifecycle_candidate is not None
+                          and lifecycle_candidate.id == body.adopt_session_id
+                          and _same_anchor(supplied_root, lifecycle_candidate.repo_root))
+    if not bound and not same_adoption_root:
         # #3800: a linked worktree is stored as its project's main checkout
         # (stored_anchor). NOT for an identity-bound session: its anchor is part
         # of what its claims mean (#2741) -- a grant to commit in its isolated
         # worktree is measured against that worktree, not the main checkout.
-        body.repo_root = stored_anchor(body.repo_root)
-    repo_root = body.repo_root
+        repo_root = stored_anchor(supplied_root)
     if bound and scope:
         repo_root = canonical_root(body.repo_root)
         if not repo_root:
@@ -1490,7 +1499,7 @@ async def create_session(body: SessionCreate, request: Request, response: Respon
                 Session.creator_uid == peer_uid,
                 Session.lifecycle_key == body.lifecycle_key,
                 Session.status.in_(("active", "paused")),
-            ))).scalar_one_or_none()
+            ).execution_options(populate_existing=True))).scalar_one_or_none()
             if body.adopt_session_id:
                 if lifecycle_candidate is None or lifecycle_candidate.id != body.adopt_session_id:
                     raise HTTPException(409, detail={
@@ -1510,6 +1519,15 @@ async def create_session(body: SessionCreate, request: Request, response: Respon
                         "error": "lifecycle_identity_mismatch",
                         "message": "start_session cannot change lifecycle agent identity",
                     })
+                if not bound:
+                    # Compare the legacy spelling against the fresh row before
+                    # treating adoption as a move to the main checkout.
+                    if _same_anchor(supplied_root, lifecycle_candidate.repo_root):
+                        repo_root = supplied_root
+                    elif same_adoption_root:
+                        repo_root = stored_anchor(supplied_root)
+                        if locking:
+                            await asyncio.to_thread(refuse_unbacked_patterns, scope, repo_root, repo_ctx)
                 if not is_autoregistered(lifecycle_candidate.description):
                     same_claim = (
                         json.loads(lifecycle_candidate.scope or "[]") == scope
@@ -1603,6 +1621,8 @@ async def create_session(body: SessionCreate, request: Request, response: Respon
             session.scope = json.dumps(scope)
             session.description = body.description
             session.branch = body.branch
+            if bound or not _same_anchor(repo_root, session.repo_root):
+                session.remembered_roots = None
             session.repo_root = repo_root
             session.bound_worker = worker.name if bound else ""
             session.bound_uid = bound_uid
@@ -1611,6 +1631,8 @@ async def create_session(body: SessionCreate, request: Request, response: Respon
             session.ticket_role = ticket_role
             session.delegation_id = delegation.id if delegation is not None else None
             session.parent_session_id = parent_id
+        if not bound and repo_root != supplied_root:
+            session.remember_lock_placement_roots(supplied_root)
         # Ensure session.id is populated; the owner index can refuse here.
         await _write_or_ticket_owned(db, ticket_id, peer_uid, commit=False)
         # An owner claims the ticket's pooled mail atomically with its creation
@@ -1875,8 +1897,12 @@ async def update_session(session_id: str, body: SessionUpdate, request: Request,
     session = result.scalar_one_or_none()
     if not session:
         raise HTTPException(404, "Session not found")
-    if body.repo_root is not None and session.bound_uid is None and not session.bound_worker:
-        body.repo_root = stored_anchor(body.repo_root)  # as at creation (#3800)
+    supplied_root = body.repo_root
+    loaded_root = session.repo_root
+    unbound_root_update = (supplied_root is not None
+                           and session.bound_uid is None and not session.bound_worker)
+    if unbound_root_update and not _same_anchor(supplied_root, loaded_root):
+        body.repo_root = stored_anchor(supplied_root)
     _refuse_foreign_change(request, session, body)
     if body.status is not None or body.handoff is not None:
         _require_session_capability(request, session)
@@ -1971,12 +1997,10 @@ async def update_session(session_id: str, body: SessionUpdate, request: Request,
     from ai_team_sync.routers.locks import acquisition_guard
     # Every status change is serialized with the reaper's retirement (#2811),
     # not only completion: the checks above ran on the row as loaded.
-    # A re-anchor is serialized too (#2808): POST /api/locks takes this guard,
-    # so a lock committed between the pre-check above and the assignment below
-    # would otherwise be re-pointed unchecked.
-    reanchoring = (body.repo_root is not None and body.status != "completed"
-                   and body.repo_root.rstrip("/") != (session.repo_root or "").rstrip("/"))
-    serialize = body.status is not None or reanchoring
+    # Root updates share the guard with acquisition and transfer. Recheck any
+    # move against fresh locks (#2808), and keep remembered roots added by a
+    # concurrent transfer even if this PATCH keeps the same stored root.
+    serialize = body.status is not None or body.repo_root is not None
     loaded_status = session.status
     already_completed = False
     lock_handoff = None
@@ -1998,7 +2022,11 @@ async def update_session(session_id: str, body: SessionUpdate, request: Request,
             # reaper's True on an owner-completed row, and the stale lock list
             # would name rows the reaper already deleted.
             await db.refresh(session)
-            if reanchoring:
+            if unbound_root_update and not _same_anchor(session.repo_root, loaded_root):
+                body.repo_root = (supplied_root if _same_anchor(supplied_root, session.repo_root)
+                                  else stored_anchor(supplied_root))
+            if (body.repo_root is not None and body.status != "completed"
+                    and not _same_anchor(body.repo_root, session.repo_root)):
                 fresh = (await db.execute(select(ScopeLock).where(
                     ScopeLock.session_id == session.id))).scalars().all()
                 moved = _reanchor_refusal(session, fresh, body.repo_root)
@@ -2061,6 +2089,12 @@ async def update_session(session_id: str, body: SessionUpdate, request: Request,
             # find_conflicts and the repo-anchoring comparisons are string equality
             # on this value — '/opt/anime-studio/' and '/opt/anime-studio' must not
             # read as two different repos.
+            if unbound_root_update and session.bound_uid is None and not session.bound_worker:
+                if not _same_anchor(body.repo_root, session.repo_root):
+                    # A new anchor starts a new placement for future locks.
+                    session.remembered_roots = None
+                if body.repo_root != supplied_root:
+                    session.remember_lock_placement_roots(supplied_root.rstrip("/"))
             session.repo_root = body.repo_root.rstrip("/")
 
         if body.handoff is not None:

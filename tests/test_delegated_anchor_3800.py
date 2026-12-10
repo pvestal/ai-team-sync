@@ -7,6 +7,7 @@ plus real git where a finding needs it.
 """
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 
@@ -480,3 +481,235 @@ def test_3800_h_supervisor_does_not_report_failed_transfer_for_a_completed_child
 
     cli = _cli_harness(monkeypatch, already_completed)
     assert cli._handoff_child_locks("http://localhost:8400", "child", "parent", "token") == (0, "")
+
+
+# --- Independent review of 35e4a82: preserve the original lexical placement ---
+
+@pytest.fixture
+def real_worktrees(tmp_path):
+    main = tmp_path / "main"
+    main.mkdir()
+    _git(main, "init", "-q", "-b", "main")
+    for name in ("src/a.py", "src/b.py", "sub/f.py"):
+        file = main / name
+        file.parent.mkdir(exist_ok=True)
+        file.write_text("pass\n")
+    _git(main, "add", "-A")
+    _git(main, "commit", "-qm", "base")
+    worktree = tmp_path / "linked"
+    second = tmp_path / "linked-second"
+    for checkout in (worktree, second):
+        _git(main, "worktree", "add", "-q", "--detach", str(checkout))
+    return str(main), str(worktree), str(second)
+
+
+@pytest.mark.parametrize("spelling", ["subdirectory", "nested-repo", "removed-worktree"])
+async def test_p1_check_keeps_the_original_worktree_placement(
+        client, peer, real_worktrees, spelling):
+    main, worktree, _ = real_worktrees
+    pattern = "sub/f.py" if spelling == "nested-repo" else "src/a.py"
+    holder = await _sid(client, peer, OTHER_UID, "claude-code:holder", [pattern],
+                        repo_root=worktree)
+    assert await _stored(client, holder) == main
+    assert await _check(client, main, pattern)
+    if spelling == "subdirectory":
+        root, path = f"{worktree}/src", "a.py"
+    else:
+        if spelling == "nested-repo":
+            _git(f"{worktree}/sub", "init", "-q", "-b", "main")
+        else:
+            _git(main, "worktree", "remove", worktree)
+        root, path = "", f"{worktree}/{pattern}"
+    assert await _check(client, root, path)
+
+
+async def test_p1_precommit_keeps_the_original_worktree_placement(client, peer, real_worktrees):
+    main, worktree, _ = real_worktrees
+    await _sid(client, peer, OTHER_UID, "claude-code:holder", ["src/a.py"],
+               repo_root=worktree, lock_mode="exclusive")
+    third = await _sid(client, peer, OTHER_UID, "claude-code:third", repo_root=main)
+    assert not await _precommit(client, main, "src/a.py", third)
+    assert not await _precommit(client, f"{worktree}/src", "a.py", third)
+
+
+async def test_p1_ownership_fallback_keeps_the_removed_worktrees_placement(
+        client, peer, real_worktrees):
+    main, worktree, _ = real_worktrees
+    holder = await _sid(client, peer, OTHER_UID, "claude-code:holder", ["src/a.py"],
+                        repo_root=worktree)
+    _git(main, "worktree", "remove", worktree)
+    response = await client.get("/api/locks/ownership", params={
+        "repo_root": main, "paths": f"{worktree}/src/a.py"})
+    assert response.status_code == 200, response.text
+    assert [row["session_id"] for row in response.json()["paths"][0]["holders"]] == [holder]
+
+
+async def test_p1_create_and_patch_remember_roots_as_stored_on_the_base(
+        client, peer, db_session, real_worktrees):
+    main, worktree, second = real_worktrees
+    created = await _sid(client, peer, OTHER_UID, "claude-code:created", repo_root=worktree + "/")
+    patched = await _sid(client, peer, OTHER_UID, "claude-code:patched", repo_root=worktree)
+    moved = await client.patch(f"/api/sessions/{patched}", json={"repo_root": second + "/"})
+    assert moved.status_code == 200, moved.text
+    assert moved.json()["repo_root"] == main
+    assert json.loads((await db_session.get(Session, created)).remembered_roots) == [worktree + "/"]
+    assert set(json.loads((await db_session.get(Session, patched)).remembered_roots)) == {
+        worktree, second}
+
+
+async def test_p1_completion_handoff_preserves_the_original_worktree_placement(
+        client, peer, real_worktrees):
+    main, worktree, _ = real_worktrees
+    parent = await _sid(client, peer, OTHER_UID, "claude-code:parent", repo_root=main)
+    child = await _implement_child(client, peer, parent, worktree, ["src/a.py"])
+    completed = await client.patch(f"/api/sessions/{child}", json={"status": "completed"},
+                                   headers={"X-ATS-Approval-Token": client.session_tokens[child]})
+    assert completed.status_code == 200, completed.text
+    assert completed.json()["lock_handoff"]["count"] == 1
+    assert await _check(client, main, "src/a.py")
+    assert await _check(client, f"{worktree}/src", "a.py")
+
+
+async def test_p1_explicit_transfer_unions_both_worktree_placements(client, peer, real_worktrees):
+    main, worktree, second = real_worktrees
+    giver = await _sid(client, peer, OTHER_UID, "claude-code:giver", ["src/a.py"],
+                       repo_root=worktree)
+    receiver = await _sid(client, peer, OTHER_UID, "claude-code:receiver", ["src/b.py"],
+                           repo_root=second)
+    transfer = await client.post("/api/locks/transfer", json={
+        "from_session_id": giver, "to_session_id": receiver},
+        headers={"X-ATS-Approval-Token": client.session_tokens[giver]})
+    assert transfer.status_code == 200, transfer.text
+    assert await _check(client, main, "src/a.py")
+    assert await _check(client, f"{worktree}/src", "a.py")
+    assert await _check(client, f"{second}/src", "b.py")
+
+
+async def test_p1_bound_holder_does_not_remember_or_read_an_extra_root(
+        client, bound_registry, peer, db_session, real_worktrees):
+    main, worktree, second = real_worktrees
+    holder = await _sid(client, peer, EXEC_UID, "echo-executor:run", ["src/a.py"],
+                        repo_root=worktree)
+    row = await db_session.get(Session, holder)
+    assert row.remembered_roots is None
+    # Even an old or invalid row with a value cannot extend a bound lock's placement.
+    row.remembered_roots = json.dumps([second])
+    await db_session.commit()
+    assert await _stored(client, holder) == worktree
+    assert await _check(client, f"{worktree}/src", "a.py")
+    assert not await _check(client, main, "src/a.py")
+    assert not await _check(client, f"{second}/src", "a.py")
+
+
+@pytest.mark.parametrize("invalid", ["", "{", '{"root": "invalid"}', '["/wrong", 7]'])
+async def test_p1_invalid_remembered_roots_leave_the_stored_placement_readable(
+        client, peer, db_session, real_worktrees, invalid):
+    main, worktree, _ = real_worktrees
+    holder = await _sid(client, peer, OTHER_UID, "claude-code:holder", ["src/a.py"],
+                        repo_root=worktree)
+    row = await db_session.get(Session, holder)
+    assert row.remembered_roots is not None
+    row.remembered_roots = invalid
+    await db_session.commit()
+    assert await _check(client, main, "src/a.py")
+    assert not await _check(client, f"{worktree}/src", "a.py")
+    assert not await _check(client, "/wrong/src", "a.py")
+
+
+async def test_item_2_patch_can_repeat_a_legacy_worktree_root_with_live_locks(
+        client, peer, db_session, real_worktrees):
+    main, worktree, _ = real_worktrees
+    holder = await _sid(client, peer, OTHER_UID, "claude-code:holder", ["src/a.py"], repo_root=main)
+    await db_session.execute(update(Session).where(Session.id == holder).values(repo_root=worktree))
+    await db_session.commit()
+    answer = await client.patch(f"/api/sessions/{holder}", json={"repo_root": worktree + "/"})
+    assert answer.status_code == 200, answer.text
+    assert answer.json()["repo_root"] == worktree
+    assert answer.json()["lock_count"] == 1
+
+
+async def test_item_2_lifecycle_adoption_and_retry_accept_the_legacy_worktree_root(
+        client, peer, db_session, real_worktrees):
+    from ai_team_sync.session_marker import AUTOREG_DESCRIPTION
+
+    main, worktree, _ = real_worktrees
+    key = "lifecycle-3800-legacy"
+    agent = "claude-code:holder"
+    holder = await _sid(client, peer, OTHER_UID, agent, ["src/a.py"], repo_root=main,
+                        description=AUTOREG_DESCRIPTION, lifecycle_key=key)
+    await db_session.execute(update(Session).where(Session.id == holder).values(repo_root=worktree))
+    await db_session.commit()
+    claim = {"developer": "t", "agent": agent, "scope": [], "repo_root": worktree,
+             "description": "claimed", "lifecycle_key": key, "adopt_session_id": holder}
+    headers = {"X-ATS-Approval-Token": client.session_tokens[holder]}
+    for _ in range(2):
+        answer = await client.post("/api/sessions", json=claim, headers=headers)
+        assert answer.status_code == 200, answer.text
+        assert answer.json()["id"] == holder
+        assert answer.json()["repo_root"] == worktree
+        assert answer.json()["lock_count"] == 1
+
+
+# --- The owner-completion handoff does not apply to these completion paths ---
+
+async def test_t_reaping_an_implement_child_releases_its_locks(
+        client, peer, db_session, real_worktrees):
+    from ai_team_sync.background_tasks import auto_complete_stale_sessions
+    from tests.test_abandoned_sessions_3844 import _age
+
+    main, worktree, _ = real_worktrees
+    parent = await _sid(client, peer, OTHER_UID, "claude-code:parent", repo_root=main)
+    child = await _implement_child(client, peer, parent, worktree, ["src/a.py"])
+    assert await _check(client, main, "src/a.py")
+    await _age(db_session, child, days=2)
+    assert await auto_complete_stale_sessions(db_session) == 1
+    row = await db_session.get(Session, child, populate_existing=True)
+    assert row.status == "completed" and row.auto_completed
+    assert (await client.get(f"/api/sessions/{parent}")).json()["scope"] == []
+    assert not await _check(client, main, "src/a.py")
+
+
+async def test_t_releasing_an_abandoned_implement_child_releases_its_locks(
+        client, peer, db_session, real_worktrees, monkeypatch):
+    from ai_team_sync.abandoned_release import TICKETLESS_RELEASE_TICKET
+    from ai_team_sync.routers import sessions
+    from tests.test_abandoned_sessions_3844 import _age, _release, _ruling
+
+    main, worktree, _ = real_worktrees
+    parent = await _sid(client, peer, OTHER_UID, "claude-code:parent", repo_root=main)
+    child = await _implement_child(client, peer, parent, worktree, ["src/a.py"])
+    assert await _check(client, main, "src/a.py")
+    await _age(db_session, child, days=2)
+
+    async def operator_ruling(_question_id, _delivery_token):
+        return _ruling(child, tower_task_id=TICKETLESS_RELEASE_TICKET)
+
+    monkeypatch.setattr(sessions, "operator_release_ruling", operator_ruling)
+    released = await _release(client, child, parent, client.session_tokens[parent])
+    assert released.status_code == 200, released.text
+    assert released.json()["status"] == "completed"
+    assert (await client.get(f"/api/sessions/{parent}")).json()["scope"] == []
+    assert not await _check(client, main, "src/a.py")
+
+
+async def test_t_owner_completion_of_a_verify_child_releases_its_locks(
+        client, peer, db_session, real_worktrees):
+    main, worktree, _ = real_worktrees
+    parent = await _sid(client, peer, OTHER_UID, "claude-code:parent", repo_root=main)
+    delegation = await client.post("/api/delegations", json={
+        "parent_session_id": parent, "delegated_worker": "codex", "mode": "VERIFY",
+        "repo_root": worktree, "scope": [], "objective": "verify", "acceptance": "tests"})
+    assert delegation.status_code == 201, delegation.text
+    child = await _sid(client, peer, OTHER_UID, "codex:delegate", repo_root=worktree,
+                       delegation_id=delegation.json()["id"])
+    # VERIFY cannot declare edit scope. Seed a live row so the mode gate is exercised.
+    db_session.add(ScopeLock(session_id=child, pattern="src/a.py", mode="advisory"))
+    await db_session.commit()
+    assert await _check(client, main, "src/a.py")
+    completed = await client.patch(f"/api/sessions/{child}", json={"status": "completed"},
+                                   headers={"X-ATS-Approval-Token": client.session_tokens[child]})
+    assert completed.status_code == 200, completed.text
+    assert completed.json()["lock_handoff"] == {
+        "parent_session_id": parent, "count": 0, "reason": "not_implement_delegation"}
+    assert (await client.get(f"/api/sessions/{parent}")).json()["scope"] == []
+    assert not await _check(client, main, "src/a.py")

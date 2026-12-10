@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -44,6 +45,8 @@ class Session(Base):
     # works in, 'tests/**' held for /opt/anime-studio false-blocks edits to
     # ~/code/ai-team-sync/tests/. '' = unanchored (legacy) -> enforced everywhere.
     repo_root: Mapped[str] = mapped_column(String(1024), default="")
+    # JSON list of earlier lexical placements for locks anchored to the main checkout.
+    remembered_roots: Mapped[str | None] = mapped_column(Text, nullable=True)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     summary: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -148,6 +151,24 @@ class Session(Base):
     override_requests_received: Mapped[list[OverrideRequest]] = relationship(
         back_populates="owner_session", foreign_keys="OverrideRequest.owner_session_id"
     )
+
+    def lock_placement_roots(self) -> list[str]:
+        if not self.remembered_roots:
+            return []
+        try:
+            roots = json.loads(self.remembered_roots)
+        except (ValueError, TypeError, RecursionError):
+            return []
+        if not isinstance(roots, list) or not all(
+                isinstance(root, str) and root.startswith("/") for root in roots):
+            return []
+        return roots
+
+    def remember_lock_placement_roots(self, *roots: str) -> None:
+        previous = self.lock_placement_roots()
+        combined = list(dict.fromkeys([*previous, *roots]))
+        if combined != previous:
+            self.remembered_roots = json.dumps(combined)
 
 
 class ScopeLock(Base):
