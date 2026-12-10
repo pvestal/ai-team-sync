@@ -223,7 +223,62 @@ def uninstall(repo: str | os.PathLike, hooks: list[str] | tuple[str, ...] = tupl
     return actions
 
 
+def hook_runtimes(repos: list[str] | tuple[str, ...]) -> dict[str, list[str]]:
+    """{interpreter: [repositories whose installed ATS hook runners exec it]}.
+
+    A runner is the `<hook>-ats` script this module writes; its interpreter is
+    whatever `--python` was at install time and it does not move when ATS is
+    redeployed elsewhere. scripts/deploy.sh reads this to refresh every install
+    the governed repositories' git hooks actually run (#3913): on 2026-12-10
+    they ran a 2026-11-07 build from a shared venv the deploy never touched.
+    Repositories that are missing or have no ATS runner contribute nothing."""
+    found: dict[str, list[str]] = {}
+    for repo in repos:
+        try:
+            hooks_dir = hooks_dir_for(repo)
+        except (InstallError, OSError):
+            continue
+        for hook in MODULES:
+            try:
+                text = (hooks_dir / f"{hook}-ats").read_text()
+            except OSError:
+                continue
+            if MARKER not in text:
+                continue
+            for line in text.splitlines():
+                if not line.startswith("exec "):
+                    continue
+                try:
+                    words = shlex.split(line)
+                except ValueError:
+                    continue
+                if len(words) >= 4 and words[2] == "-m" and words[3] == MODULES[hook]:
+                    repos_for = found.setdefault(words[1], [])
+                    if str(repo) not in repos_for:
+                        repos_for.append(str(repo))
+    return found
+
+
+def _print_runtimes() -> int:
+    """`--runtimes`: one line per interpreter the governed repositories' ATS
+    git hooks run -- `<python>\t<repo>[,<repo>...]`. Empty output: none."""
+    from ai_team_sync.operator_config import OperatorConfigError, governed_repositories
+
+    try:
+        repos = sorted(governed_repositories())
+    except OperatorConfigError as exc:
+        print(f"Error: operator config unreadable: {exc}", file=sys.stderr)
+        return 1
+    for python, used_by in sorted(hook_runtimes(repos).items()):
+        print(f"{python}\t{','.join(used_by)}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    if argv is None:
+        argv = sys.argv[1:]
+    if list(argv) == ["--runtimes"]:
+        return _print_runtimes()
     parser = argparse.ArgumentParser(
         prog="python -m ai_team_sync.git_hook_install",
         description="Install ATS git hooks into a repository's common hooks dir.")

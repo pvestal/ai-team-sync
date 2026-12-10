@@ -259,7 +259,7 @@ _IN_PROCESS_TARGETING_TOOLS = frozenset({
     "log_decision", "pause_session", "resume_session", "extend_scope",
     "readdress_message", "message_status", "send_message", "message_inbox",
     "acknowledge_message", "delete_lock", "reconcile_delegation", "ask_operator",
-    "release_abandoned_session", "record_lifecycle"})
+    "release_abandoned_session", "record_lifecycle", "transfer_locks"})
 
 
 from ai_team_sync.abandoned_release import (  # noqa: E402
@@ -1495,6 +1495,40 @@ async def list_tools() -> list[Tool]:
                     "session_id": _OWN_SESSION_SCHEMA,
                 },
                 "required": ["patterns"],
+            },
+        ),
+        Tool(
+            name="transfer_locks",
+            description=(
+                "Hand live locks from one of YOUR sessions to another ACTIVE session "
+                "with no unprotected interval: the lock rows are re-pointed in one "
+                "transaction, so the paths are held by the giver or the receiver at "
+                "every moment, never by neither. Use this instead of completing a "
+                "session (or deleting its lock) and re-taking the lock from the other "
+                "session. Both sessions must be anchored to the same repository; the "
+                "giver stays open and keeps its other locks. patterns omitted = every "
+                "transferable lock the giver holds."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "to_session_id": {
+                        "type": "string",
+                        "description": "The ACTIVE session that receives the locks.",
+                    },
+                    "patterns": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": ("Lock patterns to move, as the giver holds them. "
+                                        "Omit to move every transferable lock."),
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Why (recorded on each transferred lock).",
+                    },
+                    "session_id": _OWN_SESSION_SCHEMA,
+                },
+                "required": ["to_session_id"],
             },
         ),
         Tool(
@@ -3640,6 +3674,47 @@ async def _call_tool_impl(name: str, arguments: dict[str, Any]) -> list[TextCont
                 msg += f"Lock ID: {lock_id}\n\n"
                 msg += "⚠️ Other team members have been notified."
 
+                return [TextContent(type="text", text=msg)]
+
+            elif name == "transfer_locks":
+                refusal = await deny_mutation(client)
+                if refusal:
+                    return [TextContent(type="text", text=f"❌ {refusal}")]
+                if not active_session_id:
+                    return [TextContent(type="text", text="❌ No active session to transfer locks from. Run start_session first, or pass session_id.")]
+                token = _capability_for(active_session_id)
+                if not token:
+                    return [TextContent(type="text", text=_missing_capability("transfer_locks", active_session_id))]
+                tr = await client.post(
+                    f"{SERVER_URL}/api/locks/transfer",
+                    json={"from_session_id": active_session_id,
+                          "to_session_id": arguments["to_session_id"],
+                          "patterns": list(arguments.get("patterns") or []),
+                          "reason": arguments.get("reason", "")},
+                    headers={"X-ATS-Approval-Token": token},
+                )
+                _note_capability_refusal(active_session_id, tr)
+                if tr.status_code != 200:
+                    try:
+                        detail = tr.json().get("detail")
+                    except ValueError:
+                        detail = tr.text
+                    why = detail.get("message") if isinstance(detail, dict) else detail
+                    return [TextContent(type="text", text=(
+                        f"❌ Transfer refused (HTTP {tr.status_code}): {why}\n"
+                        "Nothing was changed: every lock is still held by the session that held it."))]
+                out = tr.json()
+                msg = (f"✅ {len(out['transferred'])} lock(s) transferred from "
+                       f"{out['from_session_id']} to {out['to_session_id']}"
+                       + (f" in {out['repo_root']}" if out.get("repo_root") else "")
+                       + " (one transaction; no path was unclaimed).\n")
+                for t in out["transferred"]:
+                    msg += f"  • moved {t['pattern']} ({t['mode']})\n"
+                for m in out["merged"]:
+                    msg += f"  • merged {m['pattern']} ({m['mode']}): the receiver already held it\n"
+                for r in out["retained"]:
+                    msg += f"  • kept {r['pattern']} ({r['mode']}): {r['why']}; still the giver's\n"
+                msg += "The giving session stays open with its remaining locks."
                 return [TextContent(type="text", text=msg)]
 
             elif name == "extend_scope":

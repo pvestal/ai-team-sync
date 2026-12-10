@@ -20,6 +20,7 @@ nothing here should be treated as one.
 | `complete_session` | mutates | Pass `session_id` to select the target; it is not an authority grant. The id is echoed back with the prior and resulting status, so you can see which row changed. Omitting it uses this caller's default selector. Releases locks. A ticket-linked session may attach a structured `handoff`; it goes to the ticket's live owner, or the next owner. Refused while a child delegation is still open, and refused on a session you do not own. |
 | `pause_session` / `resume_session` | mutates | Pauses work while keeping locks. Optional `session_id` names one of this caller context's own sessions. |
 | `extend_scope` | mutates | Adds patterns to the current session mid-flight. Optional `session_id` names one of this caller context's own sessions. |
+| `transfer_locks` | mutates | Hands live locks from one of this caller context's own sessions (`session_id`, default the current one) to another ACTIVE session (`to_session_id`) anchored to the same repository, in one transaction: the lock rows are re-pointed, so the paths are never unclaimed. Use it instead of completing a session and re-taking its locks elsewhere. `patterns` omitted moves every transferable lock; the giver stays open. Authority-bearing creation-time claims are never transferred. Any refusal changes nothing. REST: `POST /api/locks/transfer`; CLI: `ats lock transfer`. |
 | `get_session_details` | reads | Locks, decisions and commits for your session. |
 | `team_status` | reads | Who is active, their scope, and staleness. |
 

@@ -211,6 +211,33 @@ class LockCreate(BaseModel):
         return v
 
 
+class LockTransfer(BaseModel):
+    """Move live locks from one session to another in one transaction (#3913).
+
+    The giver authorizes with its own capability (X-ATS-Approval-Token). Rows
+    are re-pointed, never deleted and re-created, so no path is unclaimed at any
+    moment. `patterns` empty = every transferable lock the giver holds."""
+
+    from_session_id: str
+    to_session_id: str
+    patterns: list[str] = []
+    reason: str = ""
+
+
+class LockTransferResult(BaseModel):
+    from_session_id: str
+    to_session_id: str
+    repo_root: str = ""
+    # Re-pointed to the receiver: {lock_id, pattern, mode}.
+    transferred: list[dict] = []
+    # The receiver already held the lane at least as strongly; the giver's row
+    # was dropped in the same transaction: {pattern, mode, kept_lock_id}.
+    merged: list[dict] = []
+    # Still the giver's: authority-bearing creation-time claims, which no
+    # transfer can confer: {lock_id, pattern, mode, why}.
+    retained: list[dict] = []
+
+
 class LockCheckRequest(BaseModel):
     paths: list[str]
     session_id: str = ""

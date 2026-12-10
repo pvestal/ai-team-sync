@@ -26,6 +26,36 @@ echo "stamped ${COMMIT} (dirty=${DIRTY})"
 # does not import Textual and therefore cannot prove the interactive TUI works.
 pipx install --force '.[console]' >/dev/null
 
+# The git hooks of governed repositories are part of this deployment too
+# (#3913). Their runners exec whichever interpreter `ats hooks install` wrote
+# into them, and where other OS accounts commit (the Echo service account
+# cannot traverse ~/.local) that is a SHARED venv, a second install of this
+# package. Until this step existed nothing refreshed it: on 2026-12-10 the
+# commit guard in /opt/anime-studio and /opt/tower-echo-brain was a 2026-11-07
+# build, a month behind the server, without the rules released in between.
+# Every such install is brought to this commit and must report it.
+PIPX_PYTHON="${HOME}/.local/share/pipx/venvs/ai-team-sync/bin/python"
+"${PIPX_PYTHON}" -m ai_team_sync.git_hook_install --runtimes | while IFS=$'\t' read -r HOOK_PYTHON USED_BY; do
+  [ -n "${HOOK_PYTHON}" ] || continue
+  if [ "$(readlink -f "${HOOK_PYTHON}")" = "$(readlink -f "${PIPX_PYTHON}")" ]; then
+    echo "git-hook runtime ${HOOK_PYTHON} is the pipx install (${USED_BY})"
+    continue
+  fi
+  if [ ! -x "${HOOK_PYTHON}" ]; then
+    echo "ERROR: git hooks of ${USED_BY} run ${HOOK_PYTHON}, which is not executable." >&2
+    echo "       Repair with: ats hooks install <repo> --python <interpreter>" >&2
+    exit 1
+  fi
+  "${HOOK_PYTHON}" -m pip install --quiet . >/dev/null
+  "${HOOK_PYTHON}" -m pip install --quiet --force-reinstall --no-deps . >/dev/null
+  GOT="$("${HOOK_PYTHON}" -c 'from ai_team_sync import build_info; print(build_info.identity("git-hook")["commit"])')"
+  if [ "${GOT}" != "${COMMIT}" ]; then
+    echo "ERROR: git-hook runtime ${HOOK_PYTHON} reports build ${GOT}, expected ${COMMIT} (${USED_BY})." >&2
+    exit 1
+  fi
+  echo "git-hook runtime ${HOOK_PYTHON} -> ${GOT} (${USED_BY})"
+done
+
 # Harness behavior is part of this deployment, not an optional README step.
 # Order is load-bearing: ATS resolves governed context before the Echo ambient
 # hook contributes supplemental memory.

@@ -55,12 +55,13 @@ class GuardUnavailable(RuntimeError):
 # --- repository placement -------------------------------------------------
 
 def _git(args: list[str], cwd: str | os.PathLike | None = None,
-         check: bool = False) -> subprocess.CompletedProcess:
+         check: bool = False, env: dict | None = None) -> subprocess.CompletedProcess:
     return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True,
-                          check=check)
+                          check=check, env=env)
 
 
-def repo_roots(cwd: str | os.PathLike | None = None) -> tuple[str, str] | None:
+def repo_roots(cwd: str | os.PathLike | None = None,
+               env: dict | None = None) -> tuple[str, str] | None:
     """(worktree toplevel, canonical repo root) for the checkout containing `cwd`.
 
     The canonical root is the MAIN checkout, derived from
@@ -70,7 +71,7 @@ def repo_roots(cwd: str | os.PathLike | None = None) -> tuple[str, str] | None:
     governed. None outside a work tree (or for a bare repository).
     """
     out = _git(["rev-parse", "--path-format=absolute", "--show-toplevel",
-                "--git-common-dir"], cwd=cwd)
+                "--git-common-dir"], cwd=cwd, env=env)
     if out.returncode != 0:
         return None
     lines = [line for line in out.stdout.splitlines() if line.strip()]
@@ -404,6 +405,144 @@ def verdict(holders: list[Holder], *, governed_repo: bool, identified: bool) -> 
     return v
 
 
+# --- which of this client's sessions commits here (#3913) -----------------------
+
+def committing_session(pointer_sid: str | None, root: str, paths: list[str],
+                       sessions: list, locks: list, sibling_ids: set[str]) -> str | None:
+    """The session a commit of `paths` in repository `root` is recorded against.
+
+    One Claude session may hold several ATS sessions, one per repository it
+    works in, and its single pointer names only the one started last. The
+    commit belongs to the session that holds the claim on the committed paths:
+
+    1. the pointer's session, when it is not anchored to another repository and
+       holds a live lock covering at least one committed path;
+    2. else the sibling (`sibling_ids`: this Claude session's other ACTIVE
+       sessions whose capability its keyring holds -- held_siblings) holding
+       live locks on the most committed paths, one anchored to `root` first;
+    3. else, when the pointer's session is anchored to another repository, the
+       single sibling anchored to `root`;
+    4. else the pointer's session, as before.
+
+    Pure function of its inputs. It selects among sessions that are already
+    this client's own; it never makes another client's session "mine"."""
+    from ai_team_sync.hooks.pre_tool_use_lockcheck import _covered_by, _shared_root
+
+    by_id = {str(s.get("id", "")): s for s in sessions or []}
+
+    def anchor(sid: str) -> str:
+        raw = str((by_id.get(sid) or {}).get("repo_root") or "").rstrip("/")
+        return _shared_root(raw) if raw else ""
+
+    def covered(sid: str) -> int:
+        return sum(1 for p in paths if _covered_by(p, root, {sid}, locks))
+
+    pointer_elsewhere = bool(pointer_sid) and bool(anchor(pointer_sid)) \
+        and anchor(pointer_sid) != root
+    if pointer_sid and not pointer_elsewhere and covered(pointer_sid):
+        return pointer_sid
+    ranked = sorted(((covered(sid), anchor(sid) == root, sid)
+                     for sid in sibling_ids if sid != pointer_sid), reverse=True)
+    if ranked and ranked[0][0] > 0:
+        return ranked[0][2]
+    if pointer_elsewhere or not pointer_sid:
+        here = [sid for _n, is_here, sid in ranked if is_here]
+        if len(here) == 1:
+            return here[0]
+    return pointer_sid
+
+
+# --- git maintenance after the commit (#3913) ---------------------------------
+
+def maintenance_blockers(common_dir: str | os.PathLike) -> list[tuple[str, str]]:
+    """(worktree id, owning account) for each linked-worktree metadata directory
+    under `<common_dir>/worktrees` that this account cannot write.
+
+    git runs its automatic maintenance after the commit is complete (and, in
+    git 2.43, before the post-commit hook). `git gc`
+    expires reflogs of every worktree, which needs a lock file inside each
+    `worktrees/<id>/` directory; one directory another account created without
+    group write makes that step fail with "cannot lock ref 'worktrees/<id>/HEAD'
+    ... Permission denied / fatal: failed to run reflog / error: task 'gc'
+    failed" on every commit, although the commit itself succeeded. Never raises."""
+    out: list[tuple[str, str]] = []
+    try:
+        entries = sorted(os.scandir(os.path.join(common_dir, "worktrees")),
+                         key=lambda e: e.name)
+    except OSError:
+        return out
+    for entry in entries:
+        try:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            if os.access(entry.path, os.W_OK | os.X_OK):
+                continue
+            uid = entry.stat(follow_symlinks=False).st_uid
+        except OSError:
+            continue
+        try:
+            import pwd
+
+            owner = pwd.getpwuid(uid).pw_name
+        except (KeyError, ImportError):
+            owner = f"uid {uid}"
+        out.append((entry.name, owner))
+    return out
+
+
+def maintenance_note(commit_hash: str, common_dir: str, root: str,
+                     blockers: list[tuple[str, str]]) -> str:
+    """What to print after a commit when git's maintenance cannot succeed."""
+    names = ", ".join(name for name, _owner in blockers[:5])
+    more = f" (+{len(blockers) - 5} more)" if len(blockers) > 5 else ""
+    owners = ", ".join(sorted({owner for _name, owner in blockers}))
+    return (
+        f"{TAG} commit {commit_hash[:8]} SUCCEEDED and is in the repository. Separately, "
+        f"git's automatic maintenance (gc) cannot write {len(blockers)} linked-worktree "
+        f"metadata director{'y' if len(blockers) == 1 else 'ies'} under "
+        f"{os.path.join(common_dir, 'worktrees')} owned by {owners}: {names}{more}.\n"
+        f"{TAG} Any \"cannot lock ref 'worktrees/...'\", \"failed to run reflog\" or "
+        f"\"task 'gc' failed\" lines printed with this commit are that MAINTENANCE "
+        f"failure, not a commit failure: do not retry or amend the commit.\n"
+        f"{TAG} Repair: the owning account removes its stale worktree entries "
+        f"(`git -C {root} worktree prune` run as {owners}). Do not chmod the repository.")
+
+
+# --- is this hook the build the server is? (#3913) ----------------------------
+
+def runtime_skew(timeout: float = 2.0) -> str:
+    """'' when this hook process and the ATS server are the same build, or when
+    either cannot say; otherwise one line naming both and the remedy.
+
+    The git hooks of a governed repository run from the interpreter that
+    `ats hooks install` wrote into them. That install is not the one
+    `scripts/deploy.sh` reinstalls unless deploy refreshes it too: on
+    2026-12-10 the hooks had been a 2026-11-10 copy for a month, so guard rules
+    released since then (#3677's sibling rule) were absent exactly where a
+    commit is judged. Never raises."""
+    try:
+        import httpx
+
+        from ai_team_sync import build_info
+
+        mine = build_info.identity("git-hook")
+        with httpx.Client(timeout=timeout) as client:
+            resp = client.get(f"{server_url()}/api/version")
+        theirs = resp.json() if resp.status_code == 200 else {}
+    except Exception:  # noqa: BLE001 — a notice must never fail a commit
+        return ""
+    a, b = str(mine.get("commit") or ""), str(theirs.get("commit") or "")
+    if not a or not b or "unknown" in (a, b) or a == b:
+        return ""
+    if mine.get("revision_source") != "stamp" or theirs.get("revision_source") != "stamp":
+        return ""  # a development checkout on either side says nothing about a deploy
+    return (f"{TAG} WARNING: this git hook runs ATS build {a} "
+            f"({mine.get('package_path')}), but the ATS server is build {b}. Guard rules "
+            f"released since {a} are not applied to this commit. Refresh the hook runtime: "
+            f"scripts/deploy.sh in the ATS checkout (it reinstalls the git-hook runtime), "
+            f"or `ats hooks install` to point the hooks at the current install.")
+
+
 # --- override audit -----------------------------------------------------------
 
 def audit_log_path() -> Path:
@@ -460,6 +599,10 @@ def run_git_guard(hook: str, paths: list[str], cwd: str | None = None) -> int:
     override = (os.environ.get(OVERRIDE_ENV) or "").strip()
     ident = resolve_identity()
     sid = ident.session_id
+
+    skew = runtime_skew()
+    if skew:
+        _err(skew)
 
     if ident.conflict:
         if override:

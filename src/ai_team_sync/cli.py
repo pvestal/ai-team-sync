@@ -29,6 +29,44 @@ def _repo_root() -> str | None:
         return None
 
 
+def _canonical_repo_root() -> str:
+    """The repository the current directory belongs to, as ATS anchors it: the
+    MAIN checkout, also from inside a linked worktree (commit_guard.repo_roots),
+    so a session started in any worktree of a project gets the anchor the guards
+    and the MCP start_session use. '' outside a work tree.
+
+    Inherited GIT_* variables are dropped, as in _repo_root."""
+    from ai_team_sync.hooks.commit_guard import repo_roots
+
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    try:
+        roots = repo_roots(env=env)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return roots[1] if roots else ""
+
+
+def _own_sessions_anchored_to(root: str) -> list[dict]:
+    """This client's own ACTIVE sessions anchored to `root`: sessions whose
+    capability its keyring holds open. [] when the client or the keyring is
+    unknown (a plain shell holds none) or ATS cannot be read."""
+    from ai_team_sync import session_pointer as sp
+    from ai_team_sync.git_utils import shared_repo_root
+
+    held = sp.open_capability_sessions()
+    if not held or not root:
+        return []
+    try:
+        with httpx.Client(timeout=10) as c:
+            r = c.get(f"{_server_url()}/api/sessions", params={"status": "active"})
+        rows = r.json() if r.status_code == 200 else []
+    except (httpx.HTTPError, ValueError):
+        return []
+    rows = rows if isinstance(rows, list) else rows.get("sessions", [])
+    return [s for s in rows if s.get("id") in held and s.get("repo_root")
+            and shared_repo_root(str(s["repo_root"]).rstrip("/")) == root]
+
+
 def _finalize_child(server: str, child_id: str, token: str, summary: str) -> str | None:
     """Complete a delegated child with its own capability (#3843).
 
@@ -49,6 +87,38 @@ def _finalize_child(server: str, child_id: str, token: str, summary: str) -> str
     except ValueError:
         return "unreadable reply"
     return None if status == "completed" else f"session still {status!r}"
+
+
+def _handoff_child_locks(server: str, child_id: str, parent_session: str,
+                         token: str) -> tuple[int, str]:
+    """Hand a finished IMPLEMENT child's live locks to its parent in one
+    transaction (#3913), with the child's own capability, BEFORE the child is
+    completed. Completing the child releases its locks; the parent, which
+    reviews and usually commits the child's work, would otherwise have to
+    re-take them afterwards, with the files unclaimed in between.
+
+    (locks now held by the parent, problem). A problem never stops
+    finalization: the child is then completed as before and its locks released."""
+    try:
+        with httpx.Client(timeout=30) as c:
+            r = c.post(f"{server}/api/locks/transfer",
+                       json={"from_session_id": child_id, "to_session_id": parent_session,
+                             "reason": "delegated IMPLEMENT finished; handed to its parent"},
+                       headers={"X-ATS-Approval-Token": token})
+    except httpx.HTTPError as exc:
+        return 0, type(exc).__name__
+    if r.status_code != 200:
+        try:
+            detail = r.json().get("detail")
+            why = detail.get("message") if isinstance(detail, dict) else str(detail)
+        except ValueError:
+            why = r.text
+        return 0, f"HTTP {r.status_code}: {str(why)[:300]}"
+    try:
+        body = r.json()
+        return len(body.get("transferred") or []) + len(body.get("merged") or []), ""
+    except ValueError:
+        return 0, "unreadable reply"
 
 
 def _reject_delegation(server: str, delegation_id: str, parent_session: str,
@@ -177,6 +247,10 @@ def session_start(scope, desc, agent, no_lock, exclusive):
             "branch": _get_branch(),
             "auto_lock": not no_lock,
             "lock_mode": lock_mode,
+            # #3913: without the anchor the session is "unanchored legacy" and
+            # its repo-relative patterns match the same path in EVERY
+            # repository. The MCP start_session has always sent it.
+            "repo_root": _canonical_repo_root(),
         })
     except SystemExit:
         # Error already printed by _api
@@ -186,6 +260,7 @@ def session_start(scope, desc, agent, no_lock, exclusive):
     click.echo(f"  Developer: {data['developer']}")
     click.echo(f"  Scope: {', '.join(data['scope'])}")
     click.echo(f"  Branch: {data['branch']}")
+    click.echo(f"  Repository: {data.get('repo_root') or '<unanchored: not in a git work tree>'}")
     if data.get("lock_count"):
         click.echo(f"  Locks created: {data['lock_count']}")
 
@@ -364,22 +439,130 @@ def lock_check(paths):
 @click.option("--mode", type=click.Choice(["advisory", "exclusive"]), default="advisory",
               help="advisory (warn on overlap) or exclusive (block overlap)")
 @click.option("--reason", default="", help="Why this path is locked (shown to anyone it blocks)")
-def lock_add(pattern, mode, reason):
+@click.option("--session-id", default="", help=(
+    "The exact session to attach the lock to; it must be one whose capability this "
+    "client holds. Omit to use the pointer's session, or, when that one is anchored "
+    "to another repository, this client's one session anchored here."))
+def lock_add(pattern, mode, reason, session_id):
     """Add a scope lock to the current session.
 
     PATTERN must be a path glob (e.g. 'src/**', 'pkg/foo.py'), not prose — put the
     description in --reason. The server rejects prose patterns.
+
+    A pattern is relative to its session's repository (#3913). Run from a
+    checkout of a different repository than the pointer's session is anchored
+    to, the lock goes to this client's session anchored HERE when there is
+    exactly one, and is refused otherwise: it would claim the path in the wrong
+    repository and leave this one unclaimed.
     """
-    sid = _load_active_session()
-    if not sid:
-        click.echo("No active session. Start one first with: ats session start", err=True)
-        raise SystemExit(1)
+    if session_id:
+        if not _holds_capability(session_id):
+            click.echo(f"No capability for session {session_id} is held by this client; "
+                       f"a lock is attached only to one of its own sessions.", err=True)
+            raise SystemExit(1)
+        sid = session_id
+    else:
+        sid = _load_active_session()
+        if not sid:
+            click.echo("No active session. Start one first with: ats session start", err=True)
+            raise SystemExit(1)
+        sid = _session_for_this_repository(sid, pattern)
     resp = _api("post", "/locks", json={
         "session_id": sid, "pattern": pattern, "mode": mode, "reason": reason,
     })
     lock = resp.json()
     why = f" — {reason}" if reason else ""
     click.echo(f"Locked {lock['pattern']} ({lock['mode']}){why}")
+
+
+def _session_for_this_repository(pointer_sid: str, pattern: str) -> str:
+    """The session a lock taken in the current directory belongs to (#3913).
+
+    `pointer_sid` when it is unanchored (legacy), when the current directory is
+    not in a git work tree, or when both name the same repository. Otherwise
+    this client's ONE active session anchored here, announced; with none or
+    several, an explicit refusal that names the choices."""
+    from ai_team_sync.git_utils import shared_repo_root
+
+    here = _canonical_repo_root()
+    if not here:
+        return pointer_sid
+    try:
+        with httpx.Client(timeout=10) as c:
+            r = c.get(f"{_server_url()}/api/sessions/{pointer_sid}")
+        anchored = str((r.json() or {}).get("repo_root") or "") if r.status_code == 200 else ""
+    except (httpx.HTTPError, ValueError):
+        anchored = ""
+    anchored = shared_repo_root(anchored.rstrip("/")) if anchored else ""
+    if not anchored or anchored == here:
+        return pointer_sid
+    mine = [s for s in _own_sessions_anchored_to(here) if s.get("id") != pointer_sid]
+    if len(mine) == 1:
+        click.echo(f"note: the pointer's session {pointer_sid} is anchored to {anchored}; "
+                   f"using this client's session {mine[0]['id']} anchored to {here}.", err=True)
+        return mine[0]["id"]
+    click.echo(
+        f"Refused: the pointer's session {pointer_sid} is anchored to {anchored}, but this "
+        f"directory belongs to {here}.\nA lock pattern is relative to its session's "
+        f"repository, so '{pattern}' would be claimed in {anchored} and stay unclaimed here.",
+        err=True)
+    if mine:
+        click.echo("This client holds several sessions anchored here; name one:", err=True)
+        for s in mine:
+            click.echo(f"  ats lock add {pattern} --session-id {s['id']}"
+                       f"   # {s.get('branch') or '-'}: {(s.get('description') or '')[:60]}",
+                       err=True)
+    else:
+        click.echo(f"This client holds no session anchored to {here}. Start one from this "
+                   f"checkout (ats session start -s {pattern} -d ...), or pass --session-id "
+                   f"for one of your own sessions.", err=True)
+    raise SystemExit(1)
+
+
+@lock.command("transfer")
+@click.argument("patterns", nargs=-1)
+@click.option("--from", "from_session", default="", help=(
+    "The session giving up the locks; this client must hold its capability. "
+    "Omit for the pointer's session."))
+@click.option("--to", "to_session", required=True, help="The ACTIVE session receiving them.")
+@click.option("--reason", default="", help="Why (recorded on each transferred lock).")
+def lock_transfer(patterns, from_session, to_session, reason):
+    """Hand live locks to another session with no unprotected interval (#3913).
+
+    PATTERNS are the lock patterns to move; none = every transferable lock the
+    giving session holds. Both sessions must be anchored to the same repository.
+    The locks are re-pointed in one transaction: the paths are never unclaimed,
+    unlike completing a session and re-taking its locks from another.
+    """
+    giver = from_session or _load_active_session()
+    if not giver:
+        click.echo("No session to transfer from: pass --from, or start a session.", err=True)
+        raise SystemExit(1)
+    token = _session_capability(giver)
+    url = f"{_server_url()}/api/locks/transfer"
+    with httpx.Client(timeout=30) as client:
+        resp = client.post(url, json={
+            "from_session_id": giver, "to_session_id": to_session,
+            "patterns": list(patterns), "reason": reason,
+        }, headers={"X-ATS-Approval-Token": token})
+    if resp.status_code >= 400:
+        try:
+            detail = resp.json().get("detail")
+        except ValueError:
+            detail = resp.text
+        message = detail.get("message") if isinstance(detail, dict) else detail
+        click.echo(f"Transfer refused ({resp.status_code}): {message}", err=True)
+        raise SystemExit(1)
+    out = resp.json()
+    click.echo(f"Transferred {len(out['transferred'])} lock(s) from {out['from_session_id']} "
+               f"to {out['to_session_id']}"
+               + (f" in {out['repo_root']}" if out.get("repo_root") else "") + ".")
+    for t in out["transferred"]:
+        click.echo(f"  moved   {t['pattern']} ({t['mode']})")
+    for m in out["merged"]:
+        click.echo(f"  merged  {m['pattern']} ({m['mode']}) — the receiver already held it")
+    for r in out["retained"]:
+        click.echo(f"  kept    {r['pattern']} ({r['mode']}) — {r['why']}; still the giver's")
 
 
 @lock.command("list")
@@ -1069,6 +1252,21 @@ def delegate(parent_task, parent_session, worker, mode, scope, repo, objective,
                 effective_verdict = ret.json().get("effective_verdict")
         except Exception as exc:  # noqa: BLE001
             return_state = f"return_error: {type(exc).__name__}"
+        if mode == "IMPLEMENT" and scope and parent_session and not failure:
+            # #3913: the child's claims go to the parent atomically, so the
+            # delegated files are never unclaimed between the child finishing
+            # and the parent reviewing or committing them.
+            moved, handoff_problem = _handoff_child_locks(
+                server, child_id, parent_session, child_approval_token)
+            if handoff_problem:
+                click.echo(f"note: the child's locks were NOT handed to parent session "
+                           f"{parent_session} ({handoff_problem}); they are released when "
+                           f"the child completes, so re-take them before committing its "
+                           f"work.", err=True)
+            elif moved:
+                click.echo(f"{moved} lock(s) of the child handed to parent session "
+                           f"{parent_session} (no unclaimed interval); the parent holds "
+                           f"them until it releases them or completes.", err=True)
         problem = _finalize_child(server, child_id, child_approval_token,
                                   f"delegated {mode}: {objective[:120]}")
         # Set only once the attempt returned (Codex 45dcfbde C3): a Ctrl-C while

@@ -365,3 +365,62 @@ legitimately take ~55 s and a compound command with several git steps longer.
 and must be split. The documentation does not state how an
 exit 2 from one parallel hook combines with an exit 0 from another; the deployment
 rehearsal checks it empirically.
+
+## Several sessions, several worktrees, one committer (#3913)
+
+Recorded 2026-12-10, after one Claude session working in three linked worktrees
+of two governed repositories had its own commit refused, completed the holding
+session to get past it, and re-took the locks under a session of the other
+repository.
+
+**What a lock distinguishes.** A lock belongs to one *session*. The session
+carries the *repository* (`repo_root`: the main checkout; every linked worktree
+of a project maps to it), the *agent* label, the creating OS account and, for a
+registered subagent or a delegated child, its *parent*. The lock itself carries
+the *file pattern* and the mode. A lock does **not** distinguish worktrees or
+branches: `src/a.py` in two worktrees of one repository is one file that will be
+merged, so two sessions claiming it conflict on purpose. `src/a.py` in two
+different repositories is two files and never conflicts, provided both sessions
+are anchored.
+
+**Anchoring.** `ats session start` sends the repository it is run in, as the MCP
+`start_session` does. A session with no anchor is "unanchored legacy": its
+patterns match the same relative path in every repository, which is how sessions
+in separate repositories appeared to conflict.
+
+**Which session commits.** One Claude session may hold several ATS sessions; its
+pointer names only the last one started. The guard already treats a lock held by
+another session of the same Claude session as not foreign (#3593/#3677). The
+commit is now also *recorded* against the session that holds the claim on the
+committed paths (`commit_guard.committing_session`), and `ats lock add` run in a
+checkout of another repository than the pointer's session goes to this client's
+one session anchored there, or is refused with the choices named. A delegated
+child's commit is recorded against the child.
+
+**Moving a claim.** `ats lock transfer` / MCP `transfer_locks` /
+`POST /api/locks/transfer` re-point lock rows from one session to another in one
+transaction, authorized by the giver's capability, between sessions of one OS
+account anchored to one repository. The path is held by one of the two at every
+moment. Completing a session and re-taking its locks elsewhere leaves it held by
+neither in between. `ats delegate` hands a finished IMPLEMENT child's locks to its
+parent this way before completing the child.
+
+**Completion.** Completing a session releases that session's locks and no
+others. Hand over first what another session still needs.
+
+**The hook is a separate install.** The git hooks run from the interpreter
+`ats hooks install` wrote into them; for the governed repositories that is a
+shared venv other OS accounts can execute. `scripts/deploy.sh` now refreshes
+every such install (`python -m ai_team_sync.git_hook_install --runtimes` lists
+them) and fails if one does not report the deployed commit. The pre-commit
+guard prints a WARNING naming both builds when its own differs from the
+server's.
+
+**After the commit.** git attempts its automatic maintenance (gc) once the
+commit exists and exits 0 whatever maintenance does. When a linked-worktree
+metadata directory under `<git dir>/worktrees` is not writable by the committing
+account, gc prints `cannot lock ref 'worktrees/<id>/HEAD' ... Permission denied`,
+`fatal: failed to run reflog`, `error: task 'gc' failed` on every commit. The
+post-commit hook then prints that the commit SUCCEEDED, names the directories
+and their owner, and states the repair: the owning account prunes its stale
+worktree entries. It is never repaired by changing permissions on the repository.
