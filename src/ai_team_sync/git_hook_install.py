@@ -259,9 +259,35 @@ def hook_runtimes(repos: list[str] | tuple[str, ...]) -> dict[str, list[str]]:
     return found
 
 
+RUNTIME_SAME, RUNTIME_SEPARATE, RUNTIME_MISSING = "same", "separate", "missing"
+
+
+def runtime_kind(python: str) -> str:
+    """How the interpreter a hook runner execs relates to THIS one: the same
+    environment, a separate install, or missing.
+
+    Decided by each interpreter's own `sys.prefix`, never by the resolved
+    executable: every virtualenv's `bin/python` is a symlink to the same base
+    interpreter, so comparing resolved paths called the shared hook venv "the
+    pipx install" and skipped it (review 44eef7d0, finding on claim g)."""
+    if not (os.path.isfile(python) and os.access(python, os.X_OK)):
+        return RUNTIME_MISSING
+    try:
+        out = subprocess.run([python, "-c", "import sys; print(sys.prefix)"],
+                             capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return RUNTIME_MISSING
+    if out.returncode != 0 or not out.stdout.strip():
+        return RUNTIME_MISSING
+    theirs = os.path.realpath(out.stdout.strip())
+    return RUNTIME_SAME if theirs == os.path.realpath(sys.prefix) else RUNTIME_SEPARATE
+
+
 def _print_runtimes() -> int:
     """`--runtimes`: one line per interpreter the governed repositories' ATS
-    git hooks run -- `<python>\t<repo>[,<repo>...]`. Empty output: none."""
+    git hooks run -- `<python>\t<repo>[,<repo>...]\t<same|separate|missing>`,
+    the last column relative to the interpreter running this command
+    (runtime_kind). Empty output: none."""
     from ai_team_sync.operator_config import OperatorConfigError, governed_repositories
 
     try:
@@ -270,7 +296,7 @@ def _print_runtimes() -> int:
         print(f"Error: operator config unreadable: {exc}", file=sys.stderr)
         return 1
     for python, used_by in sorted(hook_runtimes(repos).items()):
-        print(f"{python}\t{','.join(used_by)}")
+        print(f"{python}\t{','.join(used_by)}\t{runtime_kind(python)}")
     return 0
 
 

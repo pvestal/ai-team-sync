@@ -704,6 +704,8 @@ def load_delegated_capability() -> tuple[str, str] | None:
         data = json.loads((_state_dir() / DELEGATED_CAPABILITY_FILE).read_text(encoding="utf-8"))
     except Exception:
         return None
+    if not isinstance(data, dict):
+        return None  # valid JSON of another shape is not a capability (#3913)
     sid, token = str(data.get("session_id") or ""), str(data.get("token") or "")
     return (sid, token) if sid and token else None
 

@@ -454,8 +454,36 @@ def committing_session(pointer_sid: str | None, root: str, paths: list[str],
 
 # --- git maintenance after the commit (#3913) ---------------------------------
 
-def maintenance_blockers(common_dir: str | os.PathLike) -> list[tuple[str, str, str, bool]]:
-    """(worktree id, owning account, checkout path, checkout exists) for each
+CHECKOUT_LIVE, CHECKOUT_GONE, CHECKOUT_UNKNOWN = "live", "gone", "unknown"
+
+
+def checkout_state(pointer: str) -> str:
+    """Whether the checkout a worktree registration points at exists, as far as
+    THIS account can tell.
+
+    'gone' only when the kernel says the path is absent (ENOENT/ENOTDIR). A
+    path this account may not look at (EACCES on a parent directory: another
+    account's private directory) is 'unknown', never 'gone': treating
+    "cannot see" as "missing" is exactly how `git worktree prune` deleted three
+    live registrations on 2026-12-10 (review 44eef7d0, maintenance finding)."""
+    if not pointer:
+        return CHECKOUT_UNKNOWN
+    try:
+        os.lstat(pointer)
+        return CHECKOUT_LIVE
+    except (FileNotFoundError, NotADirectoryError):
+        # Absent as named. Still only 'gone' if the nearest existing ancestor is
+        # one this account can search; otherwise the absence is not proven.
+        parent = os.path.dirname(pointer.rstrip("/"))
+        while parent and parent != "/" and not os.path.lexists(parent):
+            parent = os.path.dirname(parent)
+        return CHECKOUT_GONE if os.access(parent or "/", os.X_OK) else CHECKOUT_UNKNOWN
+    except OSError:
+        return CHECKOUT_UNKNOWN
+
+
+def maintenance_blockers(common_dir: str | os.PathLike) -> list[tuple[str, str, str, str]]:
+    """(worktree id, owning account, checkout path, checkout state) for each
     linked-worktree metadata directory under `<common_dir>/worktrees` that this
     account cannot write.
 
@@ -467,9 +495,9 @@ def maintenance_blockers(common_dir: str | os.PathLike) -> list[tuple[str, str, 
     ... Permission denied / fatal: failed to run reflog / error: task 'gc'
     failed" on every commit, although the commit itself succeeded.
 
-    "checkout exists" is this account's view of the path the entry's `gitdir`
-    file names: False means the registration is stale. Never raises."""
-    out: list[tuple[str, str, str, bool]] = []
+    The state is checkout_state() of the path the entry's `gitdir` file names:
+    live, gone, or unknown. Never raises."""
+    out: list[tuple[str, str, str, str]] = []
     try:
         entries = sorted(os.scandir(os.path.join(common_dir, "worktrees")),
                          key=lambda e: e.name)
@@ -490,31 +518,33 @@ def maintenance_blockers(common_dir: str | os.PathLike) -> list[tuple[str, str, 
             owner = pwd.getpwuid(uid).pw_name
         except (KeyError, ImportError):
             owner = f"uid {uid}"
-        checkout, exists = "", True
+        checkout, state = "", CHECKOUT_UNKNOWN
         try:
             pointer = Path(entry.path, "gitdir").read_text().strip()
             checkout = os.path.dirname(pointer) if pointer else ""
-            exists = bool(checkout) and os.path.lexists(pointer)
+            state = checkout_state(pointer)
         except OSError:
-            pass  # unreadable: not proven stale
-        out.append((entry.name, owner, checkout, exists))
+            pass  # unreadable: not proven anything
+        out.append((entry.name, owner, checkout, state))
     return out
 
 
 def maintenance_note(commit_hash: str, common_dir: str, root: str,
-                     blockers: list[tuple[str, str, str, bool]]) -> str:
+                     blockers: list[tuple[str, str, str, str]]) -> str:
     """What to print after a commit when git's maintenance cannot succeed.
 
-    The repair names exact directories. It never says `git worktree prune`:
-    run by the owning account, prune also deletes the registration of every
-    LIVE worktree that account cannot see (a checkout under another account's
-    private directory looks missing to it). Measured 2026-12-10 on
-    /opt/tower-echo-brain: pruning two stale entries as the service account
-    removed three live registrations as well; they had to be rebuilt by hand."""
+    The repair names exact directories, and only those whose checkout is
+    PROVEN gone. It never says `git worktree prune`: run by the owning account,
+    prune also deletes the registration of every LIVE worktree that account
+    cannot see (a checkout under another account's private directory looks
+    missing to it). Measured 2026-12-10 on /opt/tower-echo-brain: pruning two
+    stale entries as the service account removed three live registrations as
+    well; they had to be rebuilt by hand."""
     worktrees = os.path.join(common_dir, "worktrees")
     owners = ", ".join(sorted({b[1] for b in blockers}))
-    stale = [b for b in blockers if not b[3]]
-    live = [b for b in blockers if b[3]]
+    gone = [b for b in blockers if b[3] == CHECKOUT_GONE]
+    live = [b for b in blockers if b[3] == CHECKOUT_LIVE]
+    unknown = [b for b in blockers if b[3] == CHECKOUT_UNKNOWN]
     lines = [
         f"{TAG} commit {commit_hash[:8]} SUCCEEDED and is in the repository. Separately, "
         f"git's automatic maintenance (gc) cannot write {len(blockers)} linked-worktree "
@@ -524,17 +554,23 @@ def maintenance_note(commit_hash: str, common_dir: str, root: str,
         f"\"task 'gc' failed\" lines printed with this commit are that MAINTENANCE "
         f"failure, not a commit failure: do not retry or amend the commit.",
     ]
-    if stale:
-        names = " ".join(b[0] for b in stale[:8]) + (
-            f" (+{len(stale) - 8} more)" if len(stale) > 8 else "")
+    if gone:
+        names = " ".join(b[0] for b in gone[:8]) + (
+            f" (+{len(gone) - 8} more)" if len(gone) > 8 else "")
         lines.append(
-            f"{TAG} Repair ({len(stale)} stale: the checkout is gone): the owning account "
+            f"{TAG} Repair ({len(gone)} stale: the checkout is gone): the owning account "
             f"deletes exactly these directories in {worktrees}: {names}")
-    for name, owner, checkout, _exists in live[:8]:
+    for name, owner, checkout, _state in live[:8]:
         lines.append(
             f"{TAG} Repair ({name}: a live checkout at {checkout or '?'}): {owner} gives "
             f"the group write access to that ONE directory, or removes its worktree "
             f"(`git worktree remove`).")
+    for name, owner, checkout, _state in unknown[:8]:
+        lines.append(
+            f"{TAG} NOT a deletion candidate ({name}): this account cannot see "
+            f"{checkout or 'its checkout'}, so whether it still exists is unknown. "
+            f"{owner}, who can see it, decides: write access for the group on that ONE "
+            f"directory if it is in use, `git worktree remove` if it is not.")
     lines.append(
         f"{TAG} Do NOT run `git worktree prune` as another account (it also deletes the "
         f"registrations of live worktrees that account cannot see), and do not chmod "

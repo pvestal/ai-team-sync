@@ -492,7 +492,7 @@ def lock_add(pattern, mode, reason, session_id):
             raise SystemExit(1)
         sid = session_id
     else:
-        sid = _load_active_session()
+        sid = _own_active_session()
         if not sid:
             click.echo("No active session. Start one first with: ats session start", err=True)
             raise SystemExit(1)
@@ -503,6 +503,46 @@ def lock_add(pattern, mode, reason, session_id):
     lock = resp.json()
     why = f" — {reason}" if reason else ""
     click.echo(f"Locked {lock['pattern']} ({lock['mode']}){why}")
+
+
+def _own_active_session() -> str | None:
+    """The session a lock is attached to when none is named: this client's OWN.
+
+    $ATS_SESSION_ID and the per-client pointer are this client's. The shared
+    ~/.ats_session names whichever session on the box wrote it last (another
+    client of the same OS account), so it counts only when this client holds
+    that session's capability; otherwise the command is refused rather than
+    claim files for somebody else's session (review 44eef7d0, finding on claim e)."""
+    from ai_team_sync import session_pointer as sp
+
+    try:
+        sid, source = sp.resolve_pointer_source()
+    except Exception:  # noqa: BLE001
+        sid, source = None, ""
+    if sid and source in ("env", "per_session"):
+        return sid
+    if not sid:
+        try:
+            with open(_session_file()) as f:
+                sid = f.read().strip() or None
+        except OSError:
+            sid = None
+    if not sid:
+        return None
+    # A Claude/Codex client is judged by ITS OWN keyring. (The CLI also files
+    # each capability under the session's own id for plain shells, which have
+    # no client id; that store is shared by every client of the account, so it
+    # proves nothing about which client owns the session.)
+    client = (sp.claude_session_id() or "").strip()
+    owned = sid in sp.open_capability_sessions(client) if client else _holds_capability(sid)
+    if owned:
+        return sid
+    click.echo(
+        f"Refused: the only session pointer is the shared one, and it names {sid}, a "
+        f"session this client holds no capability for (another client of this account "
+        f"wrote it last). A lock is attached only to one of your own sessions: pass "
+        f"--session-id, or start a session (ats session start).", err=True)
+    raise SystemExit(1)
 
 
 def _session_for_this_repository(pointer_sid: str, pattern: str) -> str:

@@ -400,8 +400,12 @@ child's commit is recorded against the child.
 **Moving a claim.** `ats lock transfer` / MCP `transfer_locks` /
 `POST /api/locks/transfer` re-point lock rows from one session to another in one
 transaction, authorized by the giver's capability, between sessions of one OS
-account anchored to one repository. The path is held by one of the two at every
-moment. Completing a session and re-taking its locks elsewhere leaves it held by
+account anchored to one repository. A lock is placed by its holder's stored
+anchor, so the receiver's anchor must be the same string, or the main checkout
+of the linked worktree the giver is anchored to (a delegated child handing back
+to its parent); a receiver anchored to a linked-worktree path is refused, because
+committers ask about the main checkout and would no longer see the lock. The path
+is held by one of the two at every moment. Completing a session and re-taking its locks elsewhere leaves it held by
 neither in between. `ats delegate` hands a finished IMPLEMENT child's locks to its
 parent this way before completing the child.
 
@@ -424,7 +428,8 @@ account, gc prints `cannot lock ref 'worktrees/<id>/HEAD' ... Permission denied`
 post-commit hook then prints that the commit SUCCEEDED, names the directories
 and their owner, and states the repair by name: the owning account deletes
 exactly its stale metadata directories (the hook says which have no checkout
-left). It is never repaired by changing permissions on the repository, and never
+left; a checkout the committing account cannot see is reported as unknown and is
+never a deletion candidate). It is never repaired by changing permissions on the repository, and never
 by `git worktree prune` run as another account: to an account that cannot
 traverse a live worktree's parent directory the checkout looks missing, and
 prune deletes its registration. On 2026-12-10 pruning two stale entries of

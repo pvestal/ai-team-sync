@@ -805,7 +805,7 @@ def test_maintenance_note_tells_a_stale_entry_from_a_live_one(tmp_path):
     finally:
         for name in ("stale-one", "live-one"):
             os.chmod(common / "worktrees" / name, 0o755)
-    assert [(b[0], b[3]) for b in blockers] == [("live-one", True), ("stale-one", False)]
+    assert [(b[0], b[3]) for b in blockers] == [("live-one", "live"), ("stale-one", "gone")]
     assert "commit abcdef12 SUCCEEDED" in note
     assert f"deletes exactly these directories in {common / 'worktrees'}: stale-one" in note
     assert f"Repair (live-one: a live checkout at {live_checkout})" in note
@@ -974,6 +974,7 @@ def test_deploy_refreshes_and_verifies_every_git_hook_runtime():
     assert "ai_team_sync.git_hook_install --runtimes" in text
     assert '--force-reinstall --no-deps .' in text
     assert 'if [ "${GOT}" != "${COMMIT}" ]; then' in text
+    assert "readlink" not in text       # never decided by the resolved executable
     assert subprocess.run(["bash", "-n", str(ROOT / "scripts" / "deploy.sh")]).returncode == 0
 
 
@@ -1008,3 +1009,176 @@ def test_post_commit_never_raises_whatever_the_server_or_git_does(monkeypatch, t
     with pytest.raises(SystemExit) as done:
         post_commit.main()
     assert done.value.code == 0
+
+
+# --- review 44eef7d0 (Codex, BLOCK): one test per demonstrated finding ----------------------
+
+def test_transfer_from_the_main_checkout_to_a_worktree_anchored_session_is_refused(world):
+    """Finding 1. A lock is placed by its holder's stored root. A session
+    anchored to a LINKED WORKTREE path (a delegated child launched with --repo
+    <worktree>) would place the transferred lock where the commit guard, which
+    asks about the main checkout, no longer sees it."""
+    rest = Rest(world)
+    giver = rest.session("claude-code:aaaaaaaa", "echo", ["src/shared.py"], lock_mode="exclusive")
+    worktree_anchored = rest.session("claude-code:bbbbbbbb",
+                                     os.path.realpath(world.worktrees["echo-wt2"]))
+    done = rest.transfer(giver, worktree_anchored, ["src/shared.py"])
+    assert done.status_code == 409, done.text
+    detail = done.json()["detail"]
+    assert detail["error"] == "receiver_anchored_to_linked_worktree"
+    assert world.repos["echo"] in detail["message"]
+    assert sorted(rest.lock_rows(giver)) == ["src/shared.py"]
+    assert rest.lock_rows(worktree_anchored) == {}
+    # The path is still protected from a third committer.
+    world.start(world.worktrees["echo-wt1"], "src/a.py", cid=CID_OTHER)
+    refused = world.edit_commit("echo-wt1", "src/shared.py", cid=CID_OTHER)
+    assert refused.returncode != 0 and "REFUSED" in refused.stderr and giver in refused.stderr
+
+
+def test_after_a_worktree_anchored_child_hands_to_its_parent_a_third_committer_is_blocked(world):
+    """Finding 1, the allowed direction: linked-worktree giver -> receiver
+    anchored to that project's main checkout. The lock ends up placed under the
+    main checkout, and a third session's commit of the file is refused."""
+    from ai_team_sync import cli
+
+    rest = Rest(world)
+    parent = world.start(world.worktrees["echo-wt1"], "src/a.py")
+    child, _env = _delegated_child(world, rest, parent, "echo-wt2", ["src/b.py"])
+    assert world.session(child)["repo_root"] == os.path.realpath(world.worktrees["echo-wt2"])
+    assert cli._handoff_child_locks(world.url, child, parent, rest.tokens[child]) == (1, "")
+    held = rest.lock_rows(parent)["src/b.py"]
+    assert held["repo_root"] == world.repos["echo"]
+    world.start(world.worktrees["studio-wt1"], "src/a.py", cid=CID_OTHER)   # a session of its own
+    refused = world.edit_commit("echo-wt2", "src/b.py", cid=CID_OTHER)
+    assert refused.returncode != 0 and "REFUSED" in refused.stderr, refused.stderr
+
+
+def test_lock_add_refuses_the_shared_pointer_of_another_client(world):
+    """Finding on claim e. Client A starts a session; that also writes the
+    shared pointer. Client B, with no session of its own, runs `ats lock add`
+    in the same repository: refused, and nothing is attached to A's session."""
+    theirs = world.start(world.worktrees["echo-wt1"], "src/a.py", cid=CID)
+    assert (world.state / ".ats_session").read_text().strip() == theirs
+    done = world.ats("lock", "add", "src/b.py", cwd=world.worktrees["echo-wt2"],
+                     cid=CID_OTHER, check=False)
+    assert done.returncode != 0
+    assert "shared" in done.stderr and theirs in done.stderr and "--session-id" in done.stderr
+    assert world.locks(theirs) == ["src/a.py"]
+    # --session-id for a session this client holds no capability for: refused too.
+    named = world.ats("lock", "add", "src/b.py", "--session-id", "not-a-session-of-mine",
+                      cwd=world.worktrees["echo-wt2"], cid=CID_OTHER, check=False)
+    assert named.returncode != 0 and world.locks(theirs) == ["src/a.py"]
+    # The owner itself still adds through its own pointer.
+    own = world.ats("lock", "add", "src/b.py", cwd=world.worktrees["echo-wt1"], cid=CID)
+    assert "Locked src/b.py" in own.stdout and world.locks(theirs) == ["src/a.py", "src/b.py"]
+
+
+@pytest.mark.parametrize("content", ["[]", '"text"', "7", "null", "{", ""])
+def test_a_malformed_delegated_capability_file_never_makes_a_hook_raise(world, content):
+    """Finding on claim f. The file is valid JSON of the wrong shape (or not
+    JSON): the loader answers None, and the post-commit hook, run as git runs
+    it, exits 0 without a traceback."""
+    state = world.base / "child-state"
+    state.mkdir(mode=0o700)
+    (state / ".ats_delegated_capability").write_text(content)
+    env = dict(world.base_env, ATS_AGENT="codex:delegate", ATS_DELEGATION="d-1",
+               ATS_STATE_DIR=str(state))
+    loaded = _run([sys.executable, "-c",
+                   "from ai_team_sync import session_pointer as sp; "
+                   "print(sp.load_delegated_capability())"], world.base, env)
+    assert loaded.stdout.strip() == "None"
+    hook = _run([sys.executable, "-m", "ai_team_sync.hooks.post_commit"],
+                world.worktrees["echo-wt1"], env, check=False)
+    assert hook.returncode == 0 and "Traceback" not in hook.stderr, hook.stderr
+
+
+def test_a_checkout_this_account_cannot_see_is_never_a_deletion_candidate(tmp_path):
+    """Maintenance finding. "Cannot see" is not "gone": the notice gives no
+    deletion instruction for a registration whose checkout lies under a
+    directory this account may not search."""
+    from ai_team_sync.hooks import commit_guard as cg
+
+    common = tmp_path / "repo" / ".git"
+    private = tmp_path / "private"
+    (private / "live-wt").mkdir(parents=True)
+    (private / "live-wt" / ".git").write_text("gitdir: x\n")
+    admin = common / "worktrees" / "hidden"
+    admin.mkdir(parents=True)
+    (admin / "gitdir").write_text(f"{private / 'live-wt' / '.git'}\n")
+    gone = common / "worktrees" / "really-gone"
+    gone.mkdir()
+    (gone / "gitdir").write_text(f"{tmp_path / 'nothing' / '.git'}\n")
+    os.chmod(admin, 0o555)
+    os.chmod(gone, 0o555)
+    os.chmod(private, 0o000)
+    try:
+        assert cg.checkout_state(str(private / "live-wt" / ".git")) == "unknown"
+        assert cg.checkout_state(str(private / "absent" / ".git")) == "unknown"
+        assert cg.checkout_state(str(tmp_path / "nothing" / ".git")) == "gone"
+        blockers = cg.maintenance_blockers(common)
+        note = cg.maintenance_note("abcdef1234", str(common), str(tmp_path / "repo"), blockers)
+    finally:
+        for path in (private, admin, gone):
+            os.chmod(path, 0o755)
+    assert [(b[0], b[3]) for b in blockers] == [("hidden", "unknown"), ("really-gone", "gone")]
+    deletion = next(line for line in note.splitlines() if "deletes exactly" in line)
+    assert deletion.rstrip().endswith(": really-gone")
+    assert "NOT a deletion candidate (hidden)" in note
+
+
+def test_runtime_kind_tells_two_virtualenvs_apart_although_they_share_one_executable(tmp_path):
+    """Finding on claim g. Every venv's bin/python resolves to the same base
+    interpreter; the environment is its sys.prefix."""
+    made = []
+    for name in ("pipx-like", "shared-hook-venv"):
+        subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(tmp_path / name)],
+                       check=True)
+        made.append(str(tmp_path / name / "bin" / "python"))
+    assert os.path.realpath(made[0]) == os.path.realpath(made[1])
+    kinds = subprocess.run(
+        [made[0], "-c",
+         "import sys; from ai_team_sync import git_hook_install as g; "
+         "print(g.runtime_kind(sys.argv[1]), g.runtime_kind(sys.argv[2]), "
+         "g.runtime_kind(sys.argv[3]))", made[0], made[1], str(tmp_path / "missing" / "python")],
+        capture_output=True, text=True, env=dict(os.environ, PYTHONPATH=str(SOURCE)), check=True)
+    assert kinds.stdout.split() == ["same", "separate", "missing"]
+
+
+def _deploy_hook_step(tmp_path, hook_reports, kind="separate"):
+    """The git-hook-runtime step of scripts/deploy.sh, run as deploy.sh runs it
+    (set -euo pipefail), against stand-in interpreters."""
+    text = (ROOT / "scripts" / "deploy.sh").read_text()
+    step = text[text.index('PIPX_PYTHON="${HOME}'):text.index("# Harness behavior is part of")]
+    home = tmp_path / "home"
+    pipx = home / ".local/share/pipx/venvs/ai-team-sync/bin"
+    pipx.mkdir(parents=True)
+    hook = tmp_path / "hookvenv" / "bin" / "python"
+    hook.parent.mkdir(parents=True)
+    log = tmp_path / "hook-calls.log"
+    hook.write_text(f"#!/bin/sh\necho \"$*\" >> {log}\n"
+                    f"case \"$1\" in -c) echo {hook_reports} ;; esac\n")
+    (pipx / "python").write_text(
+        f"#!/bin/sh\nprintf '%s\\t%s\\t%s\\n' {hook} /opt/a,/opt/b {kind}\n")
+    for script in (hook, pipx / "python"):
+        script.chmod(0o755)
+    done = subprocess.run(
+        ["bash", "-c", f"set -euo pipefail\nCOMMIT=abc1234\n{step}\necho REACHED-NEXT-STEP"],
+        capture_output=True, text=True, env={"HOME": str(home), "PATH": os.environ["PATH"]})
+    return done, (log.read_text() if log.exists() else "")
+
+
+def test_deploy_stops_when_a_hook_runtime_does_not_report_the_deployed_commit(tmp_path):
+    done, calls = _deploy_hook_step(tmp_path, hook_reports="f3307ff")
+    assert done.returncode != 0 and "REACHED-NEXT-STEP" not in done.stdout
+    assert "reports build f3307ff, expected abc1234" in done.stderr
+    assert "-m pip install --quiet --force-reinstall --no-deps ." in calls
+
+
+def test_deploy_reinstalls_a_separate_runtime_and_verifies_the_pipx_one_too(tmp_path):
+    done, calls = _deploy_hook_step(tmp_path, hook_reports="abc1234")
+    assert done.returncode == 0 and "REACHED-NEXT-STEP" in done.stdout, done.stderr
+    assert "-m pip install" in calls and "-> abc1234" in done.stdout
+    same, calls = _deploy_hook_step(tmp_path / "same", hook_reports="f3307ff", kind="same")
+    assert same.returncode != 0 and "pip install" not in calls      # verified, not reinstalled
+    missing, _ = _deploy_hook_step(tmp_path / "missing", hook_reports="abc1234", kind="missing")
+    assert missing.returncode != 0 and "cannot be executed" in missing.stderr
