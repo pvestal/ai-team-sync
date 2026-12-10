@@ -493,34 +493,41 @@ def stored_anchor(repo_root: object) -> object:
     Filesystem only, no subprocess (git_utils.shared_repo_root): only a root
     that IS a linked worktree is mapped; anything else, including '' and a path
     that does not exist, is returned unchanged."""
-    if not isinstance(repo_root, str) or not repo_root.strip().startswith("/"):
+    if not isinstance(repo_root, str) or not repo_root.startswith("/"):
         return repo_root
     from ai_team_sync.git_utils import shared_repo_root
 
-    mapped = shared_repo_root(repo_root.strip())
+    # The string is inspected exactly as given (review e7c25f70): stripping
+    # whitespace first inspected a different path than the one supplied, so a
+    # nonexistent "<worktree> " mapped to the main checkout.
+    mapped = shared_repo_root(repo_root)
     return mapped or repo_root
 
 
 def anchor_reader():
-    """For one request: (lock_forms, query_forms), the placements a lock and a
-    caller are READ under (#3800).
+    """For one request: (query_forms, covered), how a caller and a lock are
+    READ now that anchors are stored under the main checkout (#3800).
 
-    The lexical readers are unchanged; they are handed one more placement. A
-    lock is read under its holder's stored root, as before, AND under that
-    root's main checkout when the stored root is a linked worktree. A caller is
-    read under the root it gave AND under that root's main checkout. A path is
-    covered when any pairing covers it.
+    The lexical readers are unchanged; they are handed more placements.
 
-    That only ADDS coverage. Whatever answered before still answers (the
-    as-given pairing is still tried). New: a lock stored under a worktree path
-    (a session older than stored_anchor) answers callers asking about the main
-    checkout, which is every guard; and a caller that asks with a worktree root
-    is answered by locks stored under the main checkout.
+    * query_forms(path, caller_root): the query as given; the same relative
+      path under the main checkout when the caller's root is a linked
+      worktree; and, for an ABSOLUTE path inside a linked worktree, the same
+      file under the main checkout (a relative lock held by a session that
+      named that worktree used to cover that absolute path, and is stored
+      under the main checkout now).
+    * covered(queries, pattern, lock_root, owner): the as-given pairing first,
+      exactly as before. Then, for a holder that is NOT identity-bound, every
+      query form against the lock as stored and against the lock under its
+      main checkout (a row stored under a worktree path before stored_anchor).
 
-    An identity-bound holder's lock is read under its stored root only: its
-    anchor is its isolated worktree on purpose (#2741), and what it blocks in
-    the main checkout is decided by the authority checks, not here."""
-    from ai_team_sync.scope_paths import reader_lock, reader_query
+    That only ADDS coverage: the as-given pairing is always tried, so whatever
+    answered before still answers. An identity-bound holder's lock is judged by
+    the as-given pairing alone, exactly as before this change: its anchor is
+    its isolated worktree on purpose (#2741), and what it blocks elsewhere is
+    decided by the authority checks, not by these readers."""
+    from ai_team_sync.git_utils import resolve_repo_roots
+    from ai_team_sync.scope_paths import reader_covers, reader_lock, reader_query
 
     memo: dict[object, object] = {}
 
@@ -529,21 +536,34 @@ def anchor_reader():
             memo[root] = stored_anchor(root)
         return memo[root]
 
-    def lock_forms(pattern, lock_root, owner=None):
-        forms = [reader_lock(pattern, lock_root)]
-        bound = owner is not None and (getattr(owner, "bound_uid", None) is not None
-                                       or getattr(owner, "bound_worker", ""))
-        if not bound and mapped(lock_root) != lock_root:
-            forms.append(reader_lock(pattern, mapped(lock_root)))
-        return forms
-
     def query_forms(path, caller_root):
         forms = [reader_query(path, caller_root)]
         if mapped(caller_root) != caller_root:
             forms.append(reader_query(path, mapped(caller_root)))
+        if isinstance(path, str) and path.startswith("/") and "\x00" not in path:
+            try:
+                absolute = os.path.abspath(path)
+                checkout, repository = resolve_repo_roots(absolute)
+            except (OSError, ValueError):
+                checkout, repository = None, None
+            if checkout and repository and checkout != repository \
+                    and (absolute == checkout or absolute.startswith(checkout + "/")):
+                forms.append(reader_query(repository + absolute[len(checkout):], caller_root))
         return forms
 
-    return lock_forms, query_forms
+    def covered(queries, pattern, lock_root, owner=None):
+        as_stored = reader_lock(pattern, lock_root)
+        if reader_covers(queries[0], as_stored):
+            return True
+        if owner is not None and (getattr(owner, "bound_uid", None) is not None
+                                  or getattr(owner, "bound_worker", "")):
+            return False
+        forms = [as_stored]
+        if mapped(lock_root) != lock_root:
+            forms.append(reader_lock(pattern, mapped(lock_root)))
+        return any(reader_covers(q, f) for q in queries for f in forms)
+
+    return query_forms, covered
 
 
 def refuse_unbacked_patterns(patterns: list[str], repo_root: str, ctx: RepoContext) -> None:

@@ -46,14 +46,6 @@ def _canonical_repo_root() -> str:
     return roots[1] if roots else ""
 
 
-def _anchor_for(repo: str) -> str:
-    """The session anchor for work launched in `repo`: its project's main
-    checkout when `repo` is a linked worktree, else `repo` itself."""
-    from ai_team_sync.git_utils import shared_repo_root
-
-    return shared_repo_root(repo) if repo else repo
-
-
 def _own_sessions_anchored_to(root: str) -> list[dict]:
     """This client's own ACTIVE sessions anchored to `root`: sessions whose
     capability its keyring holds open. [] when the client or the keyring is
@@ -1129,12 +1121,13 @@ def delegate(parent_task, parent_session, worker, mode, scope, repo, objective,
                     # A READ_ONLY/VERIFY child claims nothing; the server refuses it anyway.
                     "scope": list(scope) if mode == "IMPLEMENT" else [],
                     "description": f"delegated {mode} for task {parent_task or '-'}: {objective}",
-                    # #3800: the child WORKS in `repo` (its launch directory, which
-                    # may be a linked worktree) and is ANCHORED to that project's
-                    # main checkout, where its parent is anchored and where every
-                    # guard asks. The server maps it too; sending it mapped keeps
-                    # an older server from storing the worktree path.
-                    "repo_root": _anchor_for(repo), "delegation_id": d["id"],
+                    # #3800: the launch directory is sent as it is. The SERVER
+                    # stores a linked worktree under its project's main checkout
+                    # for an ordinary child and leaves an identity-bound child
+                    # anchored to its isolated worktree (#2741). Mapping it here,
+                    # before the server has decided whether the child is bound,
+                    # moved a bound child's anchor (review e7c25f70).
+                    "repo_root": repo, "delegation_id": d["id"],
                     # #3841: the branch the child works on, read from its own repo.
                     "branch": _repo_branch(repo or ""),
                 })

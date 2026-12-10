@@ -356,6 +356,31 @@ class RepoContext:
         return any(x == y or fnmatch.fnmatch(x, y) or fnmatch.fnmatch(y, x)
                    or _algebraic_overlap(x, y) for x in forms_a for y in forms_b)
 
+    def _nearest_git_root_is_a_checkout_of(self, absolute: str, root: str) -> bool:
+        """Whether the git work tree that actually CONTAINS `absolute` is one of
+        `root`'s own checkouts. place() assigns `root`'s identity to any path
+        with a checkout prefix; a separate repository nested inside a checkout
+        (a clone, a submodule) has that prefix too and is somebody else's
+        (review e7c25f70). Decided by git for the deepest existing directory of
+        the pattern's literal prefix."""
+        main = self.main(root)
+        if not main:
+            return False
+        literal, _ = literal_prefix(absolute.lstrip("/").split("/"))
+        directory = ""
+        for k in range(len(literal), -1, -1):
+            candidate = "/" + "/".join(literal[:k])
+            if os.path.isdir(candidate):
+                directory = candidate
+                break
+        if not directory:
+            return False
+        top = self._toplevel(directory)
+        if not top:
+            return False
+        own = {os.path.realpath(c) for c in self.checkouts(main)}
+        return os.path.realpath(top) in own
+
     def unbacked_reason(self, pattern: str, repo_root: str) -> tuple[int, str, str] | None:
         """(status, error, message) refusing a NEW lock `pattern` under
         `repo_root`, or None. Synchronous: it runs git."""
@@ -376,7 +401,8 @@ class RepoContext:
             # repository that contains it; the checks below judge that form.
             placed = self.place(pattern, root)
             if placed is not None and placed[0] == self.identity(root) \
-                    and not placed[1].startswith("/"):
+                    and not placed[1].startswith("/") \
+                    and self._nearest_git_root_is_a_checkout_of(canon, root):
                 pattern = canon = placed[1]
         if canon.startswith("/"):
             return (422, "pattern_outside_repo_root",

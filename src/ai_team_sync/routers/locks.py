@@ -298,6 +298,8 @@ async def transfer_locks(body: LockTransfer, request: Request,
     * authority-bearing rows (an identity-bound session's creation-time
       claims) are not transferable: asked for by pattern, the whole call is
       refused; with no patterns, they are left with the giver and reported;
+    * neither session is identity-bound (#2741): such a holder's locks are
+      read under its own anchor only, so moving one changes whom it answers;
     * all or nothing: any refusal changes no row.
     """
     from ai_team_sync.git_utils import shared_repo_root
@@ -321,6 +323,19 @@ async def transfer_locks(body: LockTransfer, request: Request,
                 f"session {s.id} belongs to another OS account; locks move only between "
                 f"sessions of the account making the request", session_id=s.id)
     _require_session_capability(request, giver)
+    for s in (giver, receiver):
+        if s.bound_uid is not None or s.bound_worker:
+            # Confirmation 318f3ba6: a lock is READ differently for an
+            # identity-bound holder (as stored only, #2741). Moving a lock
+            # across that difference changes which callers it answers, even
+            # between identical stored anchors, and a bound session's claims
+            # are what its mutation grants are measured against.
+            raise _transfer_refusal(
+                409, "identity_bound_session",
+                f"session {s.id} is identity-bound ({s.bound_worker or 'bound'}); locks are "
+                f"not transferred to or from an identity-bound session. Its claims are "
+                f"part of its authority and are read under its own anchor. Nothing was "
+                f"transferred", session_id=s.id)
 
     def _stored(s: Session) -> str:
         return canonical_root(s.repo_root or "")
@@ -501,13 +516,11 @@ async def check_locks(body: LockCheckRequest, request: Request,
     from ai_team_sync.routers.sessions import anchor_reader
 
     # A linked worktree is also read as its main checkout (#3800).
-    lock_forms, query_forms = anchor_reader()
-    locks = [(lock, owner, lock_forms(lock.pattern, lock_repo_root, owner))
-             for lock, owner, lock_repo_root in active_locks]
+    query_forms, covered = anchor_reader()
     for path in body.paths:
         queries = query_forms(path, body.repo_root)
-        hits = [(lock, owner) for lock, owner, forms in locks
-                if any(reader_covers(q, f) for q in queries for f in forms)]
+        hits = [(lock, owner) for lock, owner, lock_repo_root in active_locks
+                if covered(queries, lock.pattern, lock_repo_root, owner)]
         if not hits:
             results.append(LockCheckResult(
                 path=path, locked=False, caller_identity_unresolved=caller.unresolved))
@@ -619,7 +632,7 @@ async def lock_ownership(repo_root: str = "", paths: str = "", session_id: str =
     from ai_team_sync.routers.sessions import anchor_reader
 
     ctx = RepoContext()
-    lock_forms, query_forms = anchor_reader()
+    query_forms, anchored_cover = anchor_reader()
     active_locks = await _get_active_locks(db)
 
     def _report():
@@ -634,9 +647,8 @@ async def lock_ownership(repo_root: str = "", paths: str = "", session_id: str =
             holders = []
             for lock, owner, lock_root, lock_placed in placed_locks:
                 if placed is None or lock_placed is None:
-                    covered = any(reader_covers(q, f)
-                                  for q in query_forms(path, repo_root)
-                                  for f in lock_forms(lock.pattern, lock_root, owner))
+                    covered = anchored_cover(query_forms(path, repo_root), lock.pattern,
+                                             lock_root, owner)
                 else:
                     lock_ident, lock_rel = lock_placed
                     if ident and lock_ident and ident != lock_ident:

@@ -231,8 +231,22 @@ async def _claimed_session(client, tmp_path, monkeypatch, cid, repo_root):
     )
     assert response.status_code == 200, response.text
     row = response.json()
-    assert row["repo_root"] == repo_root and row["scope"] == ["src/**"]
+    # #3800: a linked worktree given as the anchor is stored as its main checkout.
+    from ai_team_sync.routers.sessions import stored_anchor
+
+    assert row["repo_root"] == stored_anchor(repo_root) and row["scope"] == ["src/**"]
     return sid
+
+
+async def _stored_under(db_session, sid, repo_root):
+    """A row as sessions were stored before #3800: under a linked-worktree path.
+    Such rows can still exist; the prompt hook must keep handling them."""
+    from sqlalchemy import update
+
+    from ai_team_sync.models import Session
+
+    await db_session.execute(update(Session).where(Session.id == sid).values(repo_root=repo_root))
+    await db_session.commit()
 
 
 async def _placeholder(client, tmp_path, monkeypatch, cid, first_prompt):
@@ -349,13 +363,17 @@ def _repo_with_worktree(tmp_path):
 
 @pytest.mark.asyncio
 async def test_cwd_in_the_main_checkout_of_the_anchored_worktree_is_not_blocked(
-    client, tmp_path, monkeypatch
+    client, tmp_path, monkeypatch, db_session
 ):
     """Replay of 2026-10-22 06:03Z: session 2887fb67 was anchored to its linked
-    worktree and every prompt from the /opt/anime-studio checkout was refused."""
+    worktree and every prompt from the /opt/anime-studio checkout was refused.
+    (Since #3800 a new session is stored under the main checkout; the row is put
+    back under the worktree here, as rows from before #3800 are.)"""
     repo, worktree = _repo_with_worktree(tmp_path)
     cid = "75757575-1111-2222-3333-444455556666"
     sid = await _claimed_session(client, tmp_path, monkeypatch, cid, str(worktree))
+    assert (await _row(client, sid))["repo_root"] == str(repo)
+    await _stored_under(db_session, sid, str(worktree))
     monkeypatch.setenv("ATS_COORDINATED_REPOS", f"{repo}:{ECHO_ROOT}")
 
     note = await _prompt(client, cid, repo / "packages", "what is wrong with this now?")
@@ -397,20 +415,43 @@ async def test_server_refused_reanchor_of_a_locked_session_is_not_blocked(
 
 @pytest.mark.asyncio
 async def test_cwd_inside_the_anchored_linked_worktree_is_not_a_switch(
-    client, tmp_path, monkeypatch
+    client, tmp_path, monkeypatch, db_session
 ):
     """Replay of 2026-10-22 00:05Z: a session anchored to its own linked worktree
     was refused on every prompt, because cwd_repo maps the worktree to the shared
-    checkout and that differed from the anchor."""
+    checkout and that differed from the anchor. (The row is put back under the
+    worktree here, as rows from before #3800 are.)"""
     repo, worktree = _repo_with_worktree(tmp_path)
     cid = "74747474-1111-2222-3333-444455556666"
     sid = await _claimed_session(client, tmp_path, monkeypatch, cid, str(worktree))
+    await _stored_under(db_session, sid, str(worktree))
     monkeypatch.setenv("ATS_COORDINATED_REPOS", f"{repo}:{ECHO_ROOT}")
 
     note = await _prompt(client, cid, worktree / "packages", "what is wrong with this now?")
 
     assert f"resolved repo: {worktree}" in note
     assert (await _row(client, sid))["repo_root"] == str(worktree)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", ["worktree", "main"])
+async def test_a_session_given_a_linked_worktree_is_anchored_to_the_project_and_not_blocked(
+    client, tmp_path, monkeypatch, where
+):
+    """#3800: the same two incidents with the anchor as it is stored now. The
+    session named its worktree, is stored under the main checkout, and a prompt
+    from the worktree or from the main checkout is neither a switch nor
+    blocked."""
+    repo, worktree = _repo_with_worktree(tmp_path)
+    cid = "73737373-1111-2222-3333-444455556666"
+    sid = await _claimed_session(client, tmp_path, monkeypatch, cid, str(worktree))
+    monkeypatch.setenv("ATS_COORDINATED_REPOS", f"{repo}:{ECHO_ROOT}")
+    cwd = (worktree if where == "worktree" else repo) / "packages"
+
+    note = await _prompt(client, cid, cwd, "what is wrong with this now?")
+
+    assert "BLOCKED" not in note and "refus" not in note.lower()
+    assert (await _row(client, sid))["repo_root"] == str(repo)
 
 
 @pytest.mark.asyncio

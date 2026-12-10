@@ -525,9 +525,15 @@ def maintenance_blockers(common_dir: str | os.PathLike) -> list[tuple[str, str, 
                 # git resolves a RELATIVE backlink from the registration
                 # directory itself (worktree.useRelativePaths), never from the
                 # working directory of whoever reads it (confirmation bfb28337).
-                pointer = os.path.normpath(os.path.join(entry.path, pointer))
+                # It is JOINED and handed to the kernel as it is; collapsing
+                # `..` lexically names a different file when a component before
+                # it is a symlink, and a live checkout then read as gone
+                # (confirmation 318f3ba6).
+                pointer = os.path.join(entry.path, pointer)
             checkout = os.path.dirname(pointer) if pointer else ""
             state = checkout_state(pointer)
+            if state == CHECKOUT_LIVE:
+                checkout = os.path.realpath(checkout)  # what the kernel reached, for display
         except OSError:
             pass  # unreadable: not proven anything
         out.append((entry.name, owner, checkout, state))
