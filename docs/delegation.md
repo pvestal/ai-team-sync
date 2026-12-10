@@ -395,8 +395,11 @@ reach the server.
 IMPLEMENT delegation is completed by its owner, the server hands its live locks
 to the delegating session in the same transaction. `complete_session` and
 `ats session complete` report "N lock(s) handed to parent session ..." instead
-of "locks released", and `ats delegate` reports a handoff the server had
-already done when the child completed itself before the supervisor.
+of "locks released". When the child's session is already completed by the
+time the supervisor tries its own transfer, `ats delegate` reports how many of
+the parent's locks carry the server's mark "transferred from session <child>".
+It reports that evidence only: not when or by which route a lock moved, and it
+says "check" rather than "released" when no lock carries the mark.
 
 ## Example
 

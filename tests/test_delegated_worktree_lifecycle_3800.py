@@ -18,6 +18,9 @@ with the caller bound the way a real request binds it.
 """
 from __future__ import annotations
 
+import asyncio
+import hashlib
+
 import pytest
 from httpx import AsyncClient
 
@@ -29,6 +32,8 @@ from ai_team_sync.mcp import caller_context as cc
 from tests.test_delegated_start_session_adopts import (
     ROOT, _as_child, _bound_child, _rows, _wire)
 from tests.test_hook_delivery_live import McpClient, live_ats  # noqa: F401
+from tests.test_multi_worktree_sessions_3913 import (  # noqa: F401  (fixtures)
+    ATS, Rest, _delegated_child, _git, _run, governing_ats, world)
 
 URL = "http://localhost:8400"
 THREAD_A = "019a5f42-aaaa-7000-8000-00000000000a"
@@ -223,6 +228,175 @@ def test_real_stdio_child_finishes_itself_and_its_locks_reach_the_parent(
     assert http.get(f"/api/sessions/{parent_id}").json()["status"] == "active"
 
 
+@pytest.mark.asyncio
+async def test_a_slow_first_call_does_not_undo_a_completion_made_meanwhile(
+        db_engine, monkeypatch, tmp_path):
+    """Review 69e60e0a R1. Two calls of the same caller both find no session;
+    one's proof is still in flight while the other adopts and COMPLETES the
+    row. When the slow one resumes it must not install the row again or erase
+    the recorded completion."""
+    transport = _wire(monkeypatch, db_engine, tmp_path)
+    delegation_id, child, token = await _bound_child(transport)
+    _as_child(monkeypatch, tmp_path, delegation_id, child, token)
+    context = _arrive()
+    real_proof, in_flight, release = mcp._prove_delegated_child, asyncio.Event(), asyncio.Event()
+    order = []
+
+    async def proof(client):
+        order.append(len(order))
+        result = await real_proof(client)
+        if order[-1] == 0:                           # the first caller: hold its good answer
+            in_flight.set()
+            await release.wait()
+        return result
+
+    monkeypatch.setattr(mcp, "_prove_delegated_child", proof)
+    slow = asyncio.create_task(_call(context, "get_decision_history", {"limit": 3}))
+    await in_flight.wait()
+    done = await _call(context, "complete_session", {"summary": "child done"})
+    assert "Session completed" in done, done
+    assert context.states.get(child) == "completed"
+    release.set()
+    await slow
+
+    assert context.states.get(child) == "completed"
+    assert await _status(transport, child) == "completed"
+    assert len(order) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_slow_first_call_does_not_replace_an_adoption_made_meanwhile(
+        db_engine, monkeypatch, tmp_path):
+    transport = _wire(monkeypatch, db_engine, tmp_path)
+    delegation_id, child, token = await _bound_child(transport)
+    _as_child(monkeypatch, tmp_path, delegation_id, child, token)
+    context = _arrive()
+    real_proof, in_flight, release = mcp._prove_delegated_child, asyncio.Event(), asyncio.Event()
+    installs = []
+    real_remember = mcp._remember_in_process
+
+    async def proof(client):
+        result = await real_proof(client)
+        if not in_flight.is_set():
+            in_flight.set()
+            await release.wait()
+        return result
+
+    def remember(*args, **kwargs):
+        installs.append(args[0])
+        return real_remember(*args, **kwargs)
+
+    monkeypatch.setattr(mcp, "_prove_delegated_child", proof)
+    monkeypatch.setattr(mcp, "_remember_in_process", remember)
+    slow = asyncio.create_task(_call(context, "get_decision_history", {"limit": 3}))
+    await in_flight.wait()
+    await _call(context, "get_decision_history", {"limit": 3})
+    release.set()
+    await slow
+
+    assert installs == [child]                       # installed once, by whichever finished first
+    assert context.tokens == {child: token} and context.default_session_id == child
+
+
+@pytest.mark.asyncio
+async def test_start_session_proves_once_and_answers_from_that_proof(
+        db_engine, monkeypatch, tmp_path):
+    """Review 69e60e0a R2: as at 1033de7, one start_session is one proof. A
+    second probe in the same call could disagree with the first."""
+    transport = _wire(monkeypatch, db_engine, tmp_path)
+    delegation_id, child, token = await _bound_child(transport)
+    _as_child(monkeypatch, tmp_path, delegation_id, child, token)
+    context = _arrive()
+    real_proof, proofs = mcp._prove_delegated_child, []
+
+    async def proof(client):
+        proofs.append(1)
+        # Every proof after the first fails, as a transient server error would.
+        return await real_proof(client) if len(proofs) == 1 else None
+
+    monkeypatch.setattr(mcp, "_prove_delegated_child", proof)
+
+    started = await _call(context, "start_session", {
+        "scope": [], "description": "delegated child", "repo_root": ROOT})
+
+    assert len(proofs) == 1
+    assert f"Delegated session already open: {child}" in started, started
+    assert context.tokens == {child: token} and context.default_session_id == child
+
+
+@pytest.mark.asyncio
+async def test_start_session_refusal_text_is_the_base_text(db_engine, monkeypatch, tmp_path):
+    transport = _wire(monkeypatch, db_engine, tmp_path)
+    delegation_id, child, token = await _bound_child(transport)
+    _as_child(monkeypatch, tmp_path, delegation_id, child, None)      # no capability handed
+    context = _arrive()
+
+    refused = await _call(context, "start_session", {
+        "scope": [], "description": "delegated child", "repo_root": ROOT})
+
+    assert refused == (
+        "❌ Session start refused: this process is a delegated "
+        f"child (delegation {delegation_id}) but "
+        "could not prove it holds session "
+        f"{child} (binding or capability missing). "
+        "A delegated child never opens a second session; return "
+        "to your parent.")
+    assert context.tokens == {} and context.default_session_id is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["proof raises", "client raises"])
+async def test_a_failing_adoption_changes_nothing_and_the_call_goes_on(
+        db_engine, monkeypatch, tmp_path, failure):
+    transport = _wire(monkeypatch, db_engine, tmp_path)
+    delegation_id, child, token = await _bound_child(transport)
+    _as_child(monkeypatch, tmp_path, delegation_id, child, token)
+    context = _arrive()
+    if failure == "proof raises":
+        async def proof(client):
+            raise RuntimeError("server went away")
+        monkeypatch.setattr(mcp, "_prove_delegated_child", proof)
+    else:
+        real_http, opened = mcp._ats_http, []
+
+        def http(**kwargs):
+            opened.append(1)
+            if len(opened) == 1:                     # the adoption's own client
+                raise OSError("cannot open")
+            return real_http(**kwargs)
+        monkeypatch.setattr(mcp, "_ats_http", http)
+
+    first = await _call(context, "get_decision_history", {"limit": 3})
+
+    assert "No active session" in first               # the answer 1033de7 gave
+    assert context.tokens == {} and context.default_session_id is None
+    assert context.states == {}
+    assert await _status(transport, child) == "active"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["READ_ONLY", "VERIFY", "IMPLEMENT"])
+async def test_adoption_gives_what_start_session_gives_in_every_mode(
+        db_engine, monkeypatch, tmp_path, mode):
+    """The automatic adoption leaves the caller with exactly the state an
+    explicit start_session leaves it with: the same session, the same single
+    capability, nothing else."""
+    transport = _wire(monkeypatch, db_engine, tmp_path)
+    delegation_id, child, token = await _bound_child(transport, mode=mode)
+    _as_child(monkeypatch, tmp_path, delegation_id, child, token)
+
+    automatic = _arrive(THREAD_A)
+    await _call(automatic, "get_decision_history", {"limit": 3})
+    cc.reset_context_registry_for_tests()
+    explicit = _arrive(THREAD_B)
+    await _call(explicit, "start_session", {
+        "scope": [], "description": "delegated child", "repo_root": ROOT})
+
+    for field in ("default_session_id", "tokens", "states", "parents", "agent_sessions"):
+        assert getattr(automatic, field) == getattr(explicit, field), field
+    assert automatic.tokens == {child: token}
+
+
 # --- and nobody else gets the process capability that way --------------------
 
 @pytest.mark.asyncio
@@ -339,19 +513,40 @@ async def test_outside_a_delegated_process_nothing_changes(db_engine, monkeypatc
 def test_completion_locks_line():
     assert completion_locks_line(None) == "Locks released."
     assert completion_locks_line(None, released="All locks released.") == "All locks released."
+    assert completion_locks_line("handed", released="X") == "X"          # not a dict
     handed = completion_locks_line({"parent_session_id": "P", "count": 2, "reason": ""})
-    assert handed.startswith("2 lock(s) handed to parent session P")
-    assert "released." in handed and not handed.startswith("Locks released")
-    refused = completion_locks_line(
-        {"parent_session_id": "P", "count": 0, "reason": "receiver_not_active"})
-    assert refused == ("Locks released; none was handed to the delegation's parent "
-                       "(receiver_not_active).")
+    assert handed == ("2 lock(s) handed to parent session P, which holds them now; "
+                      "any other lock of this session was released.")
+    assert completion_locks_line(
+        {"parent_session_id": "P", "count": 0, "reason": "receiver_not_active"}) \
+        == "Locks released; none was handed to the delegation's parent (receiver_not_active)."
     assert completion_locks_line({"parent_session_id": None, "count": 0, "reason": ""}) \
         == "Locks released; none was handed to the delegation's parent."
-    # A count without a parent, or a non-integer count, never reads as a handoff.
-    assert "handed to parent" not in completion_locks_line({"count": 3})
-    assert "handed to parent" not in completion_locks_line(
-        {"parent_session_id": "P", "count": True})
+
+
+UNREADABLE = "The server's reply does not say where this session's locks went; check the lock list."
+
+
+@pytest.mark.parametrize("reply", [
+    {"count": 1, "parent_session_id": True},          # review 69e60e0a R5: a parent that is not a string
+    {"count": 1, "parent_session_id": 7},
+    {"count": 1, "parent_session_id": ["P"]},
+    {"count": 1, "parent_session_id": ""},
+    {"count": 1, "parent_session_id": "   "},
+    {"count": 3},                                     # a count with no parent
+    {"count": True, "parent_session_id": "P"},
+    {"count": "2", "parent_session_id": "P"},
+    {"count": -1, "parent_session_id": "P"},
+    {"count": 1.0, "parent_session_id": "P"},
+    {"count": 0, "parent_session_id": 7},
+    {"count": 0, "parent_session_id": "P", "reason": {"x": 1}},
+    {"parent_session_id": "P"},
+    {},
+])
+def test_a_reply_of_another_shape_is_never_read_as_an_outcome(reply):
+    line = completion_locks_line(reply)
+    assert line == UNREADABLE
+    assert "handed to parent" not in line and "released" not in line
 
 
 class _Reply:
@@ -359,10 +554,16 @@ class _Reply:
         self.status_code, self._body = status, body
 
     def json(self):
+        if isinstance(self._body, Exception):
+            raise self._body
         return self._body
 
 
-def _supervisor_sees(monkeypatch, child_status, locks):
+def _supervisor_sees(monkeypatch, child, locks, child_status=200, locks_status=200):
+    """cli._already_handed_note against a stubbed server: `child` and `locks`
+    are the JSON bodies (or an exception json() raises)."""
+    calls = []
+
     class _Client:
         def __init__(self, *a, **k):
             pass
@@ -374,34 +575,120 @@ def _supervisor_sees(monkeypatch, child_status, locks):
             return False
 
         def get(self, url):
+            calls.append(("GET", url))
             if url.endswith("/api/locks"):
-                return _Reply(200, locks)
-            return _Reply(200, {"id": "child", "status": child_status})
+                return _Reply(locks_status, locks)
+            return _Reply(child_status, child)
+
+        def __getattr__(self, name):                 # any other verb is a failure
+            raise AssertionError(f"the note must only read: {name}")
 
     monkeypatch.setattr(cli.httpx, "Client", _Client)
-    return cli._already_handed_note(URL, "child", "parent")
+    return cli._already_handed_note(URL, "child", "parent"), calls
 
 
-def test_supervisor_reports_a_handoff_the_server_already_did(monkeypatch):
-    note = _supervisor_sees(monkeypatch, "completed", [
-        {"session_id": "parent", "pattern": "a.py",
-         "reason": "[transferred from session child at 2026-12-10T19:27:25Z: ...]"},
+DONE = {"id": "child", "status": "completed"}
+MARK = "[transferred from session child at 2026-12-10T19:27:25Z: ...]"
+
+
+def test_supervisor_reports_the_marked_locks_and_nothing_about_when(monkeypatch):
+    note, calls = _supervisor_sees(monkeypatch, DONE, [
+        {"session_id": "parent", "pattern": "a.py", "reason": MARK},
         {"session_id": "parent", "pattern": "own.py", "reason": ""},
-        {"session_id": "someone-else", "pattern": "b.py",
-         "reason": "[transferred from session child at ...]"},
+        {"session_id": "parent", "pattern": "odd.py", "reason": None},
+        {"session_id": "someone-else", "pattern": "b.py", "reason": MARK},
+        "not a row",
     ])
-    assert note.startswith("1 lock(s) of the child are held by parent session parent")
+    assert note == ("1 lock(s) held by parent session parent are marked as transferred "
+                    "from the child session child.")
+    # Review 69e60e0a R6: an earlier explicit transfer writes the same mark, so
+    # the note names the mark and never the moment or the route.
+    for claim in ("when the child completed", "at completion", "handed them over",
+                  "completed its own session"):
+        assert claim not in note
+    assert [verb for verb, _url in calls] == ["GET", "GET"]
 
 
 def test_supervisor_does_not_call_unmarked_locks_released(monkeypatch):
-    note = _supervisor_sees(monkeypatch, "completed", [
+    note, _calls = _supervisor_sees(monkeypatch, DONE, [
         {"session_id": "parent", "pattern": "own.py", "reason": ""}])
-    assert note.startswith("note:") and "Check the parent's locks" in note
-    assert "handed over when" not in note
+    assert note.startswith("note: the child session child was already completed when")
+    assert "check the parent's locks before committing" in note
+    assert "may have been released" in note            # a possibility, not a fact
+    assert "completed its own session" not in note     # who completed it is not known here
+
+
+@pytest.mark.parametrize("child", [
+    None, [], "completed", 7,                          # review 69e60e0a R6: 200 with JSON that is no object
+    {"status": "active"}, {"status": None}, {},
+    ValueError("not json"), RuntimeError("anything"),
+])
+def test_supervisor_note_is_silent_and_never_raises_on_an_unreadable_child(monkeypatch, child):
+    note, _calls = _supervisor_sees(monkeypatch, child, [
+        {"session_id": "parent", "pattern": "a.py", "reason": MARK}])
+    assert note == ""
+
+
+@pytest.mark.parametrize("locks,status", [
+    (None, 200), ({"locks": []}, 200), ("x", 200), ([], 500),
+    (ValueError("not json"), 200), (RuntimeError("anything"), 200)])
+def test_supervisor_note_is_silent_on_an_unreadable_lock_list(monkeypatch, locks, status):
+    note, _calls = _supervisor_sees(monkeypatch, DONE, locks, locks_status=status)
+    assert note == ""
+
+
+def test_supervisor_note_survives_a_client_that_cannot_connect(monkeypatch):
+    class _Down:
+        def __init__(self, *a, **k):
+            raise OSError("no route")
+
+    monkeypatch.setattr(cli.httpx, "Client", _Down)
+    assert cli._already_handed_note(URL, "child", "parent") == ""
 
 
 def test_supervisor_says_nothing_for_a_child_that_is_still_live(monkeypatch):
-    assert _supervisor_sees(monkeypatch, "active", []) == ""
+    note, calls = _supervisor_sees(monkeypatch, {"id": "child", "status": "active"}, [])
+    assert note == "" and len(calls) == 1              # the lock list is not even read
+
+
+# --- the command line, against a real server and real worktrees ---------------
+
+def test_cli_child_in_a_linked_worktree_commits_completes_and_its_lock_reaches_the_parent(world):
+    """The delegated worktree lifecycle end to end with the installed commit
+    guard: the child, launched in a linked worktree, commits its authorized
+    file, completes its OWN session, and the parent holds the lock afterwards.
+    The parent does nothing between the delegation and the check."""
+    rest = Rest(world)
+    parent = world.start(world.worktrees["echo-wt1"], "src/a.py")
+    child, env = _delegated_child(world, rest, parent, "echo-wt2", ["src/b.py"])
+    env = dict(env, ATS_SESSION_ID=child)
+    path = world.worktrees["echo-wt2"] / "src/b.py"
+    path.write_text(path.read_text() + "# delegated\n")
+    _git(world.worktrees["echo-wt2"], "add", "--", "src/b.py", env=env)
+    commit = _git(world.worktrees["echo-wt2"], "commit", "-m", "delegated b", "--",
+                  "src/b.py", env=env, check=False)
+    assert commit.returncode == 0, commit.stderr
+    assert world.row("select session_id from commit_records") == [(child,)]
+
+    done = _run([*ATS, "session", "complete", "-m", "child done"],
+                world.worktrees["echo-wt2"], env, check=False)
+
+    assert done.returncode == 0, done.stderr
+    assert f"1 lock(s) handed to parent session {parent}" in done.stdout
+    assert "Locks released." not in done.stdout
+    assert world.session(child)["status"] == "completed"
+    assert world.session(parent)["status"] == "active"
+    assert world.locks(parent) == ["src/a.py", "src/b.py"] and world.locks(child) == []
+
+
+def test_cli_ordinary_completion_text_is_unchanged(world):
+    session = world.start(world.worktrees["echo-wt1"], "src/a.py")
+    done = world.ats("session", "complete", "--session-id", session, "-m", "done",
+                     cwd=world.worktrees["echo-wt1"])
+    row = world.session(session)
+    assert done.stdout == (
+        f"Session completed: {session} (agent {row['agent']}, status completed, "
+        f"completed_at {row['completed_at']}). Locks released.\n")
 
 
 # --- what the child is told ---------------------------------------------------
@@ -425,8 +712,32 @@ def test_implement_packet_says_how_to_commit_and_finish():
     assert "Do not start another session" in packet
 
 
+# sha256 of the packets 1033de7 builds for the same arguments (computed on a
+# checkout of 1033de7 with the _packet() call below).
+BASE_PACKET_SHA256 = {
+    "READ_ONLY": "adce769573ce12607b46685248e3ae4ee2f775eb3d4d79c4f58cb72b49b1d653",
+    "VERIFY": "57c7fde90faa077d47081d04d3734065c7c243483e02cf2ab25c4157847f01df",
+    "IMPLEMENT": "fabb84af9d456b1c5c1942bbca1244cca407fe73f5a6f79cc48b7a5570861a01",
+}
+
+
+def _sha(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
 @pytest.mark.parametrize("mode", ["READ_ONLY", "VERIFY"])
-def test_other_modes_are_not_told_to_commit(mode):
+def test_other_modes_get_the_packet_they_got_before_byte_for_byte(mode):
     packet = _packet(mode)
+    assert _sha(packet) == BASE_PACKET_SHA256[mode]
     assert "HOW TO FINISH THIS DELEGATION YOURSELF" not in packet
     assert "git commit -m" not in packet
+
+
+def test_the_rules_are_the_only_addition_and_sit_just_before_the_brief_separator():
+    packet = _packet("IMPLEMENT")
+    block = "\n".join(["", *IMPLEMENT_WORKING_RULES])
+    separator = "\n".join(["", "-" * 60, ""])
+    assert packet.endswith("\n" + block + "\n" + separator)
+    assert packet.count(block) == 1
+    # Without the block it is the packet 1033de7 built.
+    assert _sha(packet.replace("\n" + block, "", 1)) == BASE_PACKET_SHA256["IMPLEMENT"]

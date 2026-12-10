@@ -1829,20 +1829,34 @@ async def _adopt_delegated_session() -> None:
     if _default_session_id():
         return
     env_sid = (os.environ.get("ATS_SESSION_ID") or "").strip()
-    if not env_sid or _states().get(env_sid):
+    if not env_sid or _states().get(env_sid) or env_sid in _tokens():
         return
     try:
         async with _ats_http(timeout=5.0) as client:
             proven = await _prove_delegated_child(client)
     except Exception:  # noqa: BLE001 — adoption is never a reason to fail a call
         return
-    if proven:
-        _remember_in_process(*proven)
+    # The proof awaited the server, and another call of this same caller may
+    # have run meanwhile: adopted the row, even completed it (review 69e60e0a,
+    # R1). Every condition is read again, and nothing is awaited between this
+    # check and the installation, so a caller that already has a session, or
+    # has recorded this row completed or revoked, is left exactly as it is.
+    if not proven or proven[0] != env_sid:
+        return
+    if not caller_ctx.is_delegated_process_caller(caller_ctx.bound_caller()):
+        return
+    if _default_session_id() or _states().get(env_sid) or env_sid in _tokens():
+        return
+    _remember_in_process(*proven)
 
 
 async def _call_tool_impl(name: str, arguments: dict[str, Any]) -> list[TextContent]:
     """Handle MCP tool calls."""
-    await _adopt_delegated_session()
+    # start_session is itself the adoption for a delegated child: it runs the
+    # proof once and answers from it. Adopting here as well would prove twice
+    # in one call, and the two probes could disagree (review 69e60e0a, R2).
+    if name != "start_session":
+        await _adopt_delegated_session()
     # Identity AND where it came from. A read may use any of it; a mutation may
     # not use the shared pointer (see mutation_refusal).
     active_session_id, identity_source = resolve_identity()

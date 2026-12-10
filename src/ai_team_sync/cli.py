@@ -130,35 +130,43 @@ def _already_handed_note(server: str, child_id: str, parent_session: str) -> str
     """What to tell the supervisor's reader when the transfer found nothing to
     move, or '' when there is nothing to say (#3800).
 
-    A child that completed its own session had its locks handed to the parent
-    by the server inside that completion. `ats delegate` then printed nothing,
-    so its output did not say where the delegated files' locks were. Read-only:
-    the child's status, and the parent's locks the server marked as transferred
-    from this child. A lock merged into one the parent already held carries no
-    such mark, so zero is reported as "check", never as "released".
+    A child whose session is completed before the supervisor's transfer has
+    had its locks dealt with at that completion; `ats delegate` then printed
+    nothing, so its output did not say where the delegated files' locks were.
+
+    Read-only, and it reports evidence only (review 69e60e0a, R6): the child's
+    status, and how many of the parent's locks carry the server's mark
+    "transferred from session <child>". It does not say WHEN or by which route
+    such a lock was transferred (an earlier explicit transfer writes the same
+    mark), nor who completed the child. A lock merged into one the parent
+    already held carries no mark, so zero is reported as "check", never as
+    "released". Nothing here can raise: a note must not stand between the
+    child's exit and its finalization.
     """
     try:
         with httpx.Client(timeout=15) as c:
             child = c.get(f"{server}/api/sessions/{child_id}")
-            if child.status_code != 200 or child.json().get("status") != "completed":
+            body = child.json() if child.status_code == 200 else None
+            if not isinstance(body, dict) or body.get("status") != "completed":
                 return ""
             locks = c.get(f"{server}/api/locks")
             rows = locks.json() if locks.status_code == 200 else None
-    except (httpx.HTTPError, ValueError):
+        if not isinstance(rows, list):
+            return ""
+        mark = f"transferred from session {child_id}"
+        held = sum(1 for row in rows if isinstance(row, dict)
+                   and row.get("session_id") == parent_session
+                   and isinstance(row.get("reason"), str) and mark in row["reason"])
+    except Exception:  # noqa: BLE001 — advisory text only
         return ""
-    if not isinstance(rows, list):
-        return ""
-    mark = f"transferred from session {child_id}"
-    held = sum(1 for row in rows if isinstance(row, dict)
-               and row.get("session_id") == parent_session
-               and mark in str(row.get("reason") or ""))
     if held:
-        return (f"{held} lock(s) of the child are held by parent session {parent_session}: "
-                f"the server handed them over when the child completed its own session.")
-    return (f"note: the child completed its own session before the supervisor, and none of "
-            f"parent session {parent_session}'s locks is marked as handed over from it "
-            f"(released at its completion, or merged into locks the parent already held). "
-            f"Check the parent's locks before committing the child's work.")
+        return (f"{held} lock(s) held by parent session {parent_session} are marked as "
+                f"transferred from the child session {child_id}.")
+    return (f"note: the child session {child_id} was already completed when the supervisor "
+            f"tried to hand its locks over, and none of parent session {parent_session}'s "
+            f"locks is marked as transferred from it. They may have been released at that "
+            f"completion or merged into locks the parent already held: check the parent's "
+            f"locks before committing the child's work.")
 
 
 def _reject_delegation(server: str, delegation_id: str, parent_session: str,

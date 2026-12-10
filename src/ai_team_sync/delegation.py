@@ -125,14 +125,27 @@ def completion_locks_line(lock_handoff: object, *, released: str = "Locks releas
     delegation completed by its owner. Both clients printed "locks released"
     for every completion, which was false for a child whose locks the server
     had just handed to its parent (seen live 2026-12-10).
-    """
-    if not isinstance(lock_handoff, dict):
-        return released
-    count, parent = lock_handoff.get("count"), lock_handoff.get("parent_session_id")
-    if isinstance(count, int) and not isinstance(count, bool) and count > 0 and parent:
-        return (f"{count} lock(s) handed to parent session {parent}, which holds them "
-                f"now; any other lock of this session was released.")
-    reason = " ".join(str(lock_handoff.get("reason") or "").split())
-    return ("Locks released; none was handed to the delegation's parent"
-            + (f" ({reason[:200]})." if reason else "."))
 
+    Only a reply of exactly that shape is read as an outcome (review 69e60e0a,
+    R5): a handoff needs an integer count above zero AND a non-empty string
+    naming the parent; "none handed" needs a count of exactly zero. Any other
+    dict says nothing about the locks, and the line says so instead of
+    guessing either way.
+    """
+    if lock_handoff is None or not isinstance(lock_handoff, dict):
+        return released
+    count = lock_handoff.get("count")
+    parent = lock_handoff.get("parent_session_id")
+    reason = lock_handoff.get("reason")
+    shaped = (isinstance(count, int) and not isinstance(count, bool) and count >= 0
+              and (parent is None or isinstance(parent, str))
+              and (reason is None or isinstance(reason, str)))
+    if shaped and count > 0 and parent and parent.strip():
+        return (f"{count} lock(s) handed to parent session {parent.strip()}, which holds "
+                f"them now; any other lock of this session was released.")
+    if shaped and count == 0:
+        why = " ".join((reason or "").split())
+        return ("Locks released; none was handed to the delegation's parent"
+                + (f" ({why[:200]})." if why else "."))
+    return ("The server's reply does not say where this session's locks went; "
+            "check the lock list.")
