@@ -958,3 +958,36 @@ def test_deploy_refreshes_and_verifies_every_git_hook_runtime():
     assert '--force-reinstall --no-deps .' in text
     assert 'if [ "${GOT}" != "${COMMIT}" ]; then' in text
     assert subprocess.run(["bash", "-n", str(ROOT / "scripts" / "deploy.sh")]).returncode == 0
+
+
+def test_post_commit_never_raises_whatever_the_server_or_git_does(monkeypatch, tmp_path):
+    """The commit already exists when this hook runs; a traceback after it
+    would read as a failed commit. Every failure inside ends as exit 0."""
+    from ai_team_sync.hooks import post_commit
+
+    monkeypatch.setenv("ATS_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("ATS_SESSION_ID", "explicit")
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    monkeypatch.setattr(post_commit, "_head", lambda: ("c" * 40, "msg"))
+
+    def explode(*a, **k):
+        raise RuntimeError("anything")
+
+    for target in ("_attributed_session", "_common_dir", "_session_id"):
+        with monkeypatch.context() as m:
+            m.setattr(post_commit, target, explode)
+            with pytest.raises(SystemExit) as done:
+                post_commit.main()
+            assert done.value.code == 0, target
+
+    class OddClient:
+        def __init__(self, *a, **k): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def post(self, *a, **k): return None        # no status_code at all
+        def get(self, *a, **k): raise RuntimeError("odd transport")
+
+    monkeypatch.setattr(post_commit.httpx, "Client", OddClient)
+    with pytest.raises(SystemExit) as done:
+        post_commit.main()
+    assert done.value.code == 0

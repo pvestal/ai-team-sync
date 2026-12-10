@@ -23,6 +23,7 @@ TOKEN = "t" * 48
 MUTATING_TOOLS = frozenset({
     "start_session", "complete_session", "pause_session", "resume_session",
     "extend_scope", "delete_lock", "check_locks",  # check_locks may create a lock row
+    "transfer_locks",  # #3913: moves lock ownership between sessions
     "delegate", "reconcile_delegation",
     "log_decision", "record_restart", "ask_operator", "release_abandoned_session",
     "record_lifecycle",

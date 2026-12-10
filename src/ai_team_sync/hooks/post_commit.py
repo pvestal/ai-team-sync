@@ -94,12 +94,22 @@ def _common_dir() -> str:
 
 
 def main():
+    """Never fails and never raises: the commit already exists, and a traceback
+    after it would read as a failed commit."""
+    try:
+        _record_and_report()
+    except Exception:  # noqa: BLE001
+        pass
+    sys.exit(0)
+
+
+def _record_and_report() -> None:
     from ai_team_sync.hooks import commit_guard as cg
 
     try:
         commit_hash, message = _head()
     except subprocess.CalledProcessError:
-        sys.exit(0)
+        return
 
     pointer_sid = _session_id()
     try:
@@ -117,13 +127,13 @@ def main():
                     "commit_hash": commit_hash,
                     "message": message,
                 })
-            if resp.status_code < 300 and session_id != pointer_sid:
+            if getattr(resp, "status_code", 500) < 300 and session_id != pointer_sid:
                 print(f"{cg.TAG} commit {commit_hash[:8]} recorded for session {session_id}, "
                       f"which holds the claim on these paths in {root}"
                       + (f" (the pointer names {pointer_sid})." if pointer_sid else "."),
                       file=sys.stderr)
-        except (httpx.HTTPError, ValueError):
-            pass  # Don't interfere with commits if server is down
+        except Exception:  # noqa: BLE001 — server down, odd reply: the commit stands
+            pass
 
     # Last, so the final lines of a commit whose maintenance failed say what
     # the git errors above them mean.
@@ -135,8 +145,6 @@ def main():
                   file=sys.stderr)
     except Exception:  # noqa: BLE001 — a notice must never fail a commit
         pass
-
-    sys.exit(0)
 
 
 if __name__ == "__main__":
