@@ -498,10 +498,13 @@ async def check_locks(body: LockCheckRequest, request: Request,
     active_locks = await _get_active_locks(db)
     results = []
 
-    locks = [(lock, owner, reader_lock(lock.pattern, lock_repo_root))
+    from ai_team_sync.routers.sessions import anchor_reader
+
+    anchor = anchor_reader()  # a linked worktree reads as its main checkout (#3800)
+    locks = [(lock, owner, reader_lock(lock.pattern, anchor(lock_repo_root)))
              for lock, owner, lock_repo_root in active_locks]
     for path in body.paths:
-        query = reader_query(path, body.repo_root)
+        query = reader_query(path, anchor(body.repo_root))
         hits = [(lock, owner) for lock, owner, form in locks if reader_covers(query, form)]
         if not hits:
             results.append(LockCheckResult(
@@ -611,7 +614,10 @@ async def lock_ownership(repo_root: str = "", paths: str = "", session_id: str =
     wanted = [p.strip() for p in paths.split(",") if p.strip()]
     if not wanted:
         raise HTTPException(422, "paths is required (comma-separated repo-relative paths)")
+    from ai_team_sync.routers.sessions import anchor_reader
+
     ctx = RepoContext()
+    anchor = anchor_reader()
     active_locks = await _get_active_locks(db)
 
     def _report():
@@ -626,8 +632,8 @@ async def lock_ownership(repo_root: str = "", paths: str = "", session_id: str =
             holders = []
             for lock, owner, lock_root, lock_placed in placed_locks:
                 if placed is None or lock_placed is None:
-                    covered = reader_covers(reader_query(path, repo_root),
-                                            reader_lock(lock.pattern, lock_root))
+                    covered = reader_covers(reader_query(path, anchor(repo_root)),
+                                            reader_lock(lock.pattern, anchor(lock_root)))
                 else:
                     lock_ident, lock_rel = lock_placed
                     if ident and lock_ident and ident != lock_ident:

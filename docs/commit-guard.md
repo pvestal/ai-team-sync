@@ -401,15 +401,18 @@ child's commit is recorded against the child.
 `POST /api/locks/transfer` re-point lock rows from one session to another in one
 transaction, authorized by the giver's capability, between sessions of one OS
 account with IDENTICAL stored anchors. A lock is placed by its holder's stored
-anchor and answers callers that ask with that anchor, so a session anchored to a
-linked-worktree path (a delegated child launched with `--repo <worktree>`) and
-one anchored to that project's main checkout cannot hand locks to each other in
-either direction: one side or the other would stop being answered. The path is
+anchor, so two differently stored sessions cannot hand locks to each other in
+either direction. Since #3800 that difference no longer arises for new sessions:
+a session given a linked worktree as its repository (a delegated child launched
+with `--repo <worktree>`, an MCP `start_session`) is STORED under the project's
+main checkout, and `/api/locks/check`, `/api/git/pre-commit-check` and
+`/api/locks/ownership` read every lock and every caller's root under the main
+checkout too, so a row stored under a worktree path before #3800 and a caller
+that asks with a worktree root are both answered for the repository. The path is
 held by one of the two at every moment. Completing a session and re-taking its locks elsewhere leaves it held by
 neither in between. `ats delegate` hands a finished IMPLEMENT child's locks to its
-parent this way before completing the child, when both are anchored alike
-(launch the child with `--repo <main checkout>`); otherwise it prints why not and
-completes the child as before.
+parent this way before completing the child; the child may be launched in a
+linked worktree (#3800).
 
 **Completion.** Completing a session releases that session's locks and no
 others. Hand over first what another session still needs.
@@ -418,7 +421,9 @@ others. Hand over first what another session still needs.
 `ats hooks install` wrote into them; for the governed repositories that is a
 shared venv other OS accounts can execute. `scripts/deploy.sh` now refreshes
 every such install (`python -m ai_team_sync.git_hook_install --runtimes` lists
-them) and fails if one does not report the deployed commit. The pre-commit
+them) and fails if one does not report the deployed commit. It also restarts the
+read-only remote MCP (`ats-mcp-remote`), which otherwise keeps answering as the
+build of its last start. The pre-commit
 guard prints a WARNING naming both builds when its own differs from the
 server's.
 

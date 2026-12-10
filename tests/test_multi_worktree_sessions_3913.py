@@ -581,7 +581,7 @@ def test_an_interrupted_session_does_not_take_back_a_path_another_session_claime
 
 # --- delegation ------------------------------------------------------------------------
 
-def _delegated_child(world, rest, parent, wt, scope, anchor="worktree"):
+def _delegated_child(world, rest, parent, wt, scope, anchor="worktree", **session_extra):
     """An IMPLEMENT delegation and its child's environment as `ats delegate`
     gives it: no Claude session, its own capability file, ATS_DELEGATION set.
     anchor="worktree": launched with --repo <linked worktree>, so the child is
@@ -596,7 +596,7 @@ def _delegated_child(world, rest, parent, wt, scope, anchor="worktree"):
         "acceptance": "tests"})
     assert made.status_code == 201, made.text
     child = rest.session("codex:delegate", worktree, scope, delegation_id=made.json()["id"],
-                         description="delegated IMPLEMENT")
+                         **{"description": "delegated IMPLEMENT", **session_extra})
     state = world.base / f"child-state-{child[:8]}"
     state.mkdir(mode=0o700)
     (state / ".ats_delegated_capability").write_text(json.dumps(
@@ -637,6 +637,7 @@ def test_a_finished_child_hands_its_locks_to_the_parent_which_then_commits(world
     rest = Rest(world)
     parent = world.start(world.worktrees["echo-wt1"], "src/a.py")
     child, _env = _delegated_child(world, rest, parent, "echo-wt2", ["src/b.py"], anchor="main")
+    assert world.session(child)["repo_root"] == world.repos["echo"]
     moved, problem = cli._handoff_child_locks(world.url, child, parent, rest.tokens[child])
     assert (moved, problem) == (1, "")
     assert world.locks(parent) == ["src/a.py", "src/b.py"] and world.locks(child) == []
@@ -1015,28 +1016,6 @@ def test_post_commit_never_raises_whatever_the_server_or_git_does(monkeypatch, t
 
 # --- review 44eef7d0 (Codex, BLOCK): one test per demonstrated finding ----------------------
 
-def test_transfer_from_the_main_checkout_to_a_worktree_anchored_session_is_refused(world):
-    """Finding 1. A lock is placed by its holder's stored root. A session
-    anchored to a LINKED WORKTREE path (a delegated child launched with --repo
-    <worktree>) would place the transferred lock where the commit guard, which
-    asks about the main checkout, no longer sees it."""
-    rest = Rest(world)
-    giver = rest.session("claude-code:aaaaaaaa", "echo", ["src/shared.py"], lock_mode="exclusive")
-    worktree_anchored = rest.session("claude-code:bbbbbbbb",
-                                     os.path.realpath(world.worktrees["echo-wt2"]))
-    done = rest.transfer(giver, worktree_anchored, ["src/shared.py"])
-    assert done.status_code == 409, done.text
-    detail = done.json()["detail"]
-    assert detail["error"] == "receiver_anchored_to_linked_worktree"
-    assert world.repos["echo"] in detail["message"]
-    assert sorted(rest.lock_rows(giver)) == ["src/shared.py"]
-    assert rest.lock_rows(worktree_anchored) == {}
-    # The path is still protected from a third committer.
-    world.start(world.worktrees["echo-wt1"], "src/a.py", cid=CID_OTHER)
-    refused = world.edit_commit("echo-wt1", "src/shared.py", cid=CID_OTHER)
-    assert refused.returncode != 0 and "REFUSED" in refused.stderr and giver in refused.stderr
-
-
 def _precommit(world, root, path, session_id=""):
     """The advisory check an agent can ask before committing, with the root IT
     works in (the route the confirmation review used)."""
@@ -1046,43 +1025,123 @@ def _precommit(world, root, path, session_id=""):
     return done.json()["can_proceed"]
 
 
-def test_a_worktree_anchored_child_cannot_hand_locks_to_a_main_anchored_parent(world):
-    """Confirmation bfb28337, finding 1. The child's lock answers a caller that
-    asks with the linked worktree as its root. Re-placed under the main checkout
-    it would stop answering that caller, so this direction is refused too: the
-    caller is blocked before the attempt and still blocked after it, and the
-    lock has not moved."""
+def _check(world, root, path):
+    done = world.client.post("/api/locks/check", json={"paths": [path], "repo_root": root})
+    assert done.status_code == 200, done.text
+    return done.json()[0]["locked"]
+
+
+def _store_under(world, sid, root):
+    """A session row as it was stored before #3800: under a linked-worktree path."""
+    with sqlite3.connect(world.db) as con:
+        con.execute("update sessions set repo_root=? where id=?", (root, sid))
+
+
+def test_a_session_given_a_linked_worktree_is_stored_under_the_main_checkout(world):
+    """#3800. Whatever client names a linked worktree as repo_root (MCP
+    start_session, a delegated child launched with --repo <worktree>), the
+    session is stored under that project's main checkout: at creation, and when
+    an existing session is re-anchored."""
+    rest = Rest(world)
+    worktree = os.path.realpath(world.worktrees["echo-wt2"])
+    given = rest.session("codex:delegate", worktree, ["src/b.py"])
+    assert world.session(given)["repo_root"] == world.repos["echo"]
+    assert rest.lock_rows(given)["src/b.py"]["repo_root"] == world.repos["echo"]
+    late = rest.session("claude-code:bbbbbbbb", "")
+    moved = world.client.patch(f"/api/sessions/{late}", json={"repo_root": worktree})
+    assert moved.status_code == 200, moved.text
+    assert world.session(late)["repo_root"] == world.repos["echo"]
+    # Not a linked worktree: stored as given.
+    assert world.session(rest.session("claude-code:bbbbbbbb", "studio"))["repo_root"] \
+        == world.repos["studio"]
+    assert world.session(rest.session("claude-code:bbbbbbbb", "/nowhere/at/all"))["repo_root"] \
+        == "/nowhere/at/all"
+
+
+def test_a_worktree_launched_child_protects_its_file_and_hands_it_to_its_parent(world):
+    """#3800, with reviews 44eef7d0 and bfb28337 in mind. A child launched in a
+    linked worktree holds its lock where every caller is answered: a third
+    party is refused whether it asks with the main checkout or with the linked
+    worktree as its root, before the handoff and after it, and its commit is
+    refused by the installed hook. The handoff to the parent succeeds."""
     from ai_team_sync import cli
 
     rest = Rest(world)
     worktree = os.path.realpath(world.worktrees["echo-wt2"])
-    parent = rest.session("claude-code:cccccccc", "echo", ["src/a.py"])
-    child = rest.session("codex:delegate", worktree, ["src/b.py"], lock_mode="exclusive")
+    parent = world.start(world.worktrees["echo-wt1"], "src/a.py")
+    child, _env = _delegated_child(world, rest, parent, "echo-wt2", ["src/b.py"],
+                                   lock_mode="exclusive")
+    assert world.session(child)["repo_root"] == world.repos["echo"]
     third = rest.session("claude-code:dddddddd", worktree)
-    assert _precommit(world, worktree, "src/b.py", third) is False
-    moved, problem = cli._handoff_child_locks(world.url, child, parent, rest.tokens[child])
-    assert moved == 0 and "HTTP 409" in problem and "linked worktree" in problem
-    refused = rest.transfer(child, parent, ["src/b.py"])
-    assert refused.status_code == 409
-    assert refused.json()["detail"]["error"] == "giver_anchored_to_linked_worktree"
+    for root in (world.repos["echo"], worktree):
+        assert _precommit(world, root, "src/b.py", third) is False, root
+        assert _check(world, root, "src/b.py") is True, root
+    assert cli._handoff_child_locks(world.url, child, parent, rest.tokens[child]) == (1, "")
+    assert world.locks(parent) == ["src/a.py", "src/b.py"] and world.locks(child) == []
+    for root in (world.repos["echo"], worktree):
+        assert _precommit(world, root, "src/b.py", third) is False, root
+        assert _check(world, root, "src/b.py") is True, root
+    world.start(world.worktrees["studio-wt1"], "src/a.py", cid=CID_OTHER)
+    refused = world.edit_commit("echo-wt2", "src/b.py", cid=CID_OTHER)
+    assert refused.returncode != 0 and "REFUSED" in refused.stderr, refused.stderr
+
+
+def test_a_lock_still_stored_under_a_worktree_path_answers_every_caller(world):
+    """A row from before #3800 (stored under a linked-worktree path). Read under
+    the main checkout, it answers a caller asking with the worktree root, as it
+    did, AND callers asking about the main checkout, which it did not: the
+    installed hook now refuses a third party's commit of that file."""
+    rest = Rest(world)
+    worktree = os.path.realpath(world.worktrees["echo-wt2"])
+    legacy = rest.session("codex:delegate", "echo", ["src/b.py"], lock_mode="exclusive")
+    _store_under(world, legacy, worktree)
+    assert world.session(legacy)["repo_root"] == worktree
+    third = rest.session("claude-code:dddddddd", "echo")
+    for root in (worktree, world.repos["echo"]):
+        assert _check(world, root, "src/b.py") is True, root
+        assert _precommit(world, root, "src/b.py", third) is False, root
+    assert _check(world, world.repos["studio"], "src/b.py") is False
+    world.start(world.worktrees["studio-wt1"], "src/a.py", cid=CID_OTHER)
+    refused = world.edit_commit("echo-wt1", "src/b.py", cid=CID_OTHER)
+    assert refused.returncode != 0 and "REFUSED" in refused.stderr and legacy in refused.stderr
+
+
+@pytest.mark.parametrize("direction", ["worktree_to_main", "main_to_worktree"])
+def test_transfer_between_differently_stored_anchors_is_refused_and_nothing_moves(
+        world, direction):
+    """Reviews 44eef7d0 and bfb28337: a transfer needs IDENTICAL stored anchors.
+    Rows stored under a worktree path can still exist (sessions older than
+    #3800); they neither give nor take locks across the difference."""
+    rest = Rest(world)
+    worktree = os.path.realpath(world.worktrees["echo-wt2"])
+    main = rest.session("claude-code:cccccccc", "echo", ["src/a.py"])
+    legacy = rest.session("codex:delegate", "echo", ["src/b.py"], lock_mode="exclusive")
+    _store_under(world, legacy, worktree)
+    giver, receiver, pattern, error = (
+        (legacy, main, "src/b.py", "giver_anchored_to_linked_worktree")
+        if direction == "worktree_to_main"
+        else (main, legacy, "src/a.py", "receiver_anchored_to_linked_worktree"))
+    refused = rest.transfer(giver, receiver, [pattern])
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"]["error"] == error
     assert world.repos["echo"] in refused.json()["detail"]["message"]
-    assert sorted(rest.lock_rows(child)) == ["src/b.py"]
-    assert sorted(rest.lock_rows(parent)) == ["src/a.py"]
-    assert _precommit(world, worktree, "src/b.py", third) is False
+    assert sorted(rest.lock_rows(legacy)) == ["src/b.py"]
+    assert sorted(rest.lock_rows(main)) == ["src/a.py"]
 
 
 def test_a_transfer_between_identically_anchored_sessions_keeps_every_caller_blocked(world):
     """What a transfer may do: between two sessions with the same stored
     anchor, a third caller is refused before and after, whichever root it asks
-    with that reaches the lock at all."""
+    with."""
     rest = Rest(world)
+    worktree = os.path.realpath(world.worktrees["echo-wt2"])
     giver = rest.session("claude-code:aaaaaaaa", "echo", ["src/shared.py"], lock_mode="exclusive")
     receiver = rest.session("claude-code:bbbbbbbb", "echo")
     third = rest.session("claude-code:dddddddd", "echo")
-    before = _precommit(world, world.repos["echo"], "src/shared.py", third)
+    before = [_precommit(world, r, "src/shared.py", third) for r in (world.repos["echo"], worktree)]
     assert rest.transfer(giver, receiver, ["src/shared.py"]).status_code == 200
-    after = _precommit(world, world.repos["echo"], "src/shared.py", third)
-    assert (before, after) == (False, False)
+    after = [_precommit(world, r, "src/shared.py", third) for r in (world.repos["echo"], worktree)]
+    assert before == [False, False] and after == [False, False]
     world.start(world.worktrees["echo-wt1"], "src/a.py", cid=CID_OTHER)
     refused = world.edit_commit("echo-wt1", "src/shared.py", cid=CID_OTHER)
     assert refused.returncode != 0 and "REFUSED" in refused.stderr and receiver in refused.stderr
@@ -1272,3 +1331,50 @@ def test_deploy_stops_when_the_pipx_install_itself_is_stale(tmp_path):
     assert none.returncode != 0 and "REACHED-NEXT-STEP" not in none.stdout
     ok, _ = _deploy_hook_step(tmp_path / "ok", hook_reports="abc1234", listed=False)
     assert ok.returncode == 0 and "pipx install -> abc1234" in ok.stdout
+
+
+def _deploy_remote_step(tmp_path, active_before, active_after, skip=False):
+    """The remote-MCP step of scripts/deploy.sh under `set -euo pipefail`, with
+    a stand-in systemctl that records what it was asked."""
+    text = (ROOT / "scripts" / "deploy.sh").read_text()
+    step = text[text.index('REMOTE_MCP_UNIT="${ATS_REMOTE_MCP_UNIT'):
+                text.index("echo\necho \"NOTE: a running client")]
+    bindir = tmp_path / "bin"
+    bindir.mkdir(parents=True)
+    log, state = tmp_path / "systemctl.log", tmp_path / "restarted"
+    (bindir / "systemctl").write_text(
+        "#!/bin/sh\n"
+        f"echo \"$*\" >> {log}\n"
+        f"case \"$*\" in\n"
+        f"  *restart*) touch {state}; exit 0 ;;\n"
+        f"  *is-active*) if [ -e {state} ]; then exit {0 if active_after else 3}; "
+        f"else exit {0 if active_before else 3}; fi ;;\n"
+        "esac\n")
+    (bindir / "systemctl").chmod(0o755)
+    (bindir / "sleep").write_text("#!/bin/sh\nexit 0\n")
+    (bindir / "sleep").chmod(0o755)
+    env = {"PATH": f"{bindir}:{os.environ['PATH']}", "HOME": str(tmp_path)}
+    if skip:
+        env["ATS_DEPLOY_SKIP_REMOTE_MCP"] = "1"
+    done = subprocess.run(
+        ["bash", "-c", f"set -euo pipefail\nCOMMIT=abc1234\n{step}\necho REACHED-NEXT-STEP"],
+        capture_output=True, text=True, env=env)
+    return done, (log.read_text() if log.exists() else "")
+
+
+def test_deploy_restarts_the_remote_mcp_and_stops_if_it_does_not_come_back(tmp_path):
+    """#3800. The remote MCP reports the build it loaded; a deploy that leaves
+    it running leaves it answering as the previous build (measured 2026-12-10:
+    f16e0dc beside a ceede6a server)."""
+    ok, calls = _deploy_remote_step(tmp_path / "ok", active_before=True, active_after=True)
+    assert ok.returncode == 0 and "REACHED-NEXT-STEP" in ok.stdout, ok.stderr
+    assert "--user restart ats-mcp-remote" in calls and "restarted, loads abc1234" in ok.stdout
+    dead, calls = _deploy_remote_step(tmp_path / "dead", active_before=True, active_after=False)
+    assert dead.returncode != 0 and "REACHED-NEXT-STEP" not in dead.stdout
+    assert "did not come back" in dead.stderr and "restart" in calls
+    absent, calls = _deploy_remote_step(tmp_path / "absent", active_before=False,
+                                        active_after=False)
+    assert absent.returncode == 0 and "restart" not in calls and "not active" in absent.stdout
+    skipped, calls = _deploy_remote_step(tmp_path / "skip", active_before=True,
+                                         active_after=True, skip=True)
+    assert skipped.returncode == 0 and "restart" not in calls and "NOT restarted" in skipped.stdout

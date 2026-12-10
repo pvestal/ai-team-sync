@@ -46,6 +46,14 @@ def _canonical_repo_root() -> str:
     return roots[1] if roots else ""
 
 
+def _anchor_for(repo: str) -> str:
+    """The session anchor for work launched in `repo`: its project's main
+    checkout when `repo` is a linked worktree, else `repo` itself."""
+    from ai_team_sync.git_utils import shared_repo_root
+
+    return shared_repo_root(repo) if repo else repo
+
+
 def _own_sessions_anchored_to(root: str) -> list[dict]:
     """This client's own ACTIVE sessions anchored to `root`: sessions whose
     capability its keyring holds open. [] when the client or the keyring is
@@ -97,9 +105,9 @@ def _handoff_child_locks(server: str, child_id: str, parent_session: str,
     reviews and usually commits the child's work, would otherwise have to
     re-take them afterwards, with the files unclaimed in between.
 
-    The server moves locks only between sessions with IDENTICAL stored anchors,
-    so a child launched with --repo <linked worktree> under a parent anchored to
-    the main checkout is refused here, and says so.
+    The server moves locks only between sessions with IDENTICAL stored anchors.
+    A child launched with --repo <linked worktree> is anchored to that project's
+    main checkout (#3800), as its parent is, so the handoff holds for it too.
 
     (locks now held by the parent, problem). A problem never stops
     finalization: the child is then completed as before and its locks released."""
@@ -1121,7 +1129,12 @@ def delegate(parent_task, parent_session, worker, mode, scope, repo, objective,
                     # A READ_ONLY/VERIFY child claims nothing; the server refuses it anyway.
                     "scope": list(scope) if mode == "IMPLEMENT" else [],
                     "description": f"delegated {mode} for task {parent_task or '-'}: {objective}",
-                    "repo_root": repo, "delegation_id": d["id"],
+                    # #3800: the child WORKS in `repo` (its launch directory, which
+                    # may be a linked worktree) and is ANCHORED to that project's
+                    # main checkout, where its parent is anchored and where every
+                    # guard asks. The server maps it too; sending it mapped keeps
+                    # an older server from storing the worktree path.
+                    "repo_root": _anchor_for(repo), "delegation_id": d["id"],
                     # #3841: the branch the child works on, read from its own repo.
                     "branch": _repo_branch(repo or ""),
                 })

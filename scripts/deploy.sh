@@ -84,6 +84,32 @@ systemctl --user restart ats-server
 sleep 2
 curl -s http://localhost:8400/api/version | python3 -m json.tool
 
+# The read-only remote MCP (the Tower connector's endpoint) is a long-running
+# process of this same package (#3800). It reports the build it LOADED, so
+# until it is restarted it keeps answering as the build of its last start: on
+# 2026-12-10 it still ran the 2026-12-06 build (f16e0dc) beside a ceede6a
+# server, because no deploy restarted it. It is restarted here when this
+# machine runs it, and the deploy stops if it does not come back.
+# ATS_DEPLOY_SKIP_REMOTE_MCP=1 leaves it alone (say why in the release record).
+REMOTE_MCP_UNIT="${ATS_REMOTE_MCP_UNIT:-ats-mcp-remote}"
+if [ "${ATS_DEPLOY_SKIP_REMOTE_MCP:-0}" = "1" ]; then
+  echo "remote MCP: ${REMOTE_MCP_UNIT} NOT restarted (ATS_DEPLOY_SKIP_REMOTE_MCP=1); it keeps the build it loaded"
+elif systemctl --user is-active --quiet "${REMOTE_MCP_UNIT}" 2>/dev/null; then
+  systemctl --user restart "${REMOTE_MCP_UNIT}"
+  REMOTE_OK=0
+  for _ in $(seq 1 30); do
+    if systemctl --user is-active --quiet "${REMOTE_MCP_UNIT}"; then REMOTE_OK=1; break; fi
+    sleep 0.5
+  done
+  if [ "${REMOTE_OK}" != "1" ]; then
+    echo "ERROR: ${REMOTE_MCP_UNIT} did not come back after the restart (systemctl --user status ${REMOTE_MCP_UNIT})." >&2
+    exit 1
+  fi
+  echo "remote MCP: ${REMOTE_MCP_UNIT} restarted, loads ${COMMIT} from the pipx install"
+else
+  echo "remote MCP: ${REMOTE_MCP_UNIT} is not active on this machine; nothing to restart"
+fi
+
 echo
 echo "NOTE: a running client's stdio MCP keeps the catalog it started with."
 echo "Restart Codex / Claude Code sessions to pick this up."

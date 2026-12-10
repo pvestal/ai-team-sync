@@ -476,6 +476,53 @@ async def warm_scope_conflicts(
                        "guard instead", exc_info=True)
 
 
+def stored_anchor(repo_root: object) -> object:
+    """The repo_root a session is STORED with: a linked worktree's path becomes
+    its project's main checkout (#3800).
+
+    A lock is placed by its holder's stored root, and the readers are lexical
+    (docs/lock-readers.md): they put the relative pattern under that exact
+    string. Every guard asks about the MAIN checkout (the git hooks and the edit
+    guard map a worktree to it before asking). So a session stored under a
+    linked-worktree path -- a delegated child launched with `--repo <worktree>`,
+    an MCP start_session given the worktree it works in -- held locks no guard
+    could see, and could not hand them to a session anchored to the main
+    checkout (the transfer needs identical stored anchors). Stored under the
+    main checkout, both hold.
+
+    Filesystem only, no subprocess (git_utils.shared_repo_root): only a root
+    that IS a linked worktree is mapped; anything else, including '' and a path
+    that does not exist, is returned unchanged."""
+    if not isinstance(repo_root, str) or not repo_root.strip().startswith("/"):
+        return repo_root
+    from ai_team_sync.git_utils import shared_repo_root
+
+    mapped = shared_repo_root(repo_root.strip())
+    return mapped or repo_root
+
+
+def anchor_reader():
+    """stored_anchor, memoized for one request: the root every lock and every
+    caller is READ under (#3800).
+
+    The readers stay lexical. What changes is the string they are handed: a
+    lock still stored under a linked-worktree path (a session from before
+    stored_anchor, or one whose worktree was created after it was anchored)
+    and a caller that asks with a linked-worktree root are both read under the
+    project's main checkout, as anchors are stored. That only ADDS coverage:
+    whatever answered under the worktree path still answers (both sides map to
+    the same root), and a lock stored under a worktree path now also answers
+    the callers that ask about the main checkout, which is every guard."""
+    memo: dict[object, object] = {}
+
+    def read(root):
+        if root not in memo:
+            memo[root] = stored_anchor(root)
+        return memo[root]
+
+    return read
+
+
 def refuse_unbacked_patterns(patterns: list[str], repo_root: str, ctx: RepoContext) -> None:
     """Refuse a NEW lock pattern that could never be honoured (#3581): 503 when
     the operator config is unreadable, 422 for an absolute pattern outside
@@ -1221,6 +1268,9 @@ def _authority_gate(body: SessionCreate, active_for_worker: int, worker=None,
 @router.post("", response_model=SessionResponse, status_code=201)
 async def create_session(body: SessionCreate, request: Request, response: Response,
                          db: AsyncSession = Depends(get_db)):
+    # The anchor is settled before anything reads it (#3800): a linked worktree
+    # is stored as its main checkout, for every client and every worker class.
+    body.repo_root = stored_anchor(body.repo_root)
     # Authority BEFORE conflicts: whether this worker may claim at all precedes
     # whether the claim collides with someone else's.
     #
@@ -1730,6 +1780,8 @@ async def update_session(session_id: str, body: SessionUpdate, request: Request,
     session = result.scalar_one_or_none()
     if not session:
         raise HTTPException(404, "Session not found")
+    if body.repo_root is not None:
+        body.repo_root = stored_anchor(body.repo_root)  # as at creation (#3800)
     _refuse_foreign_change(request, session, body)
     if body.status is not None or body.handoff is not None:
         _require_session_capability(request, session)

@@ -151,11 +151,14 @@ async def pre_commit_check(
     # The caller's own locks are left out of the VERDICT. Coverage itself is
     # unchanged -- /api/locks/check still reports them, because what covers a
     # path does not depend on who asks (docs/lock-readers.md).
-    locks = [(lock, owner, reader_lock(lock.pattern, lock_repo_root))
+    from ai_team_sync.routers.sessions import anchor_reader
+
+    anchor = anchor_reader()  # a linked worktree reads as its main checkout (#3800)
+    locks = [(lock, owner, reader_lock(lock.pattern, anchor(lock_repo_root)))
              for lock, owner, lock_repo_root in active_locks
              if not caller.owns(lock)]
     for file in staged_files:
-        query = reader_query(file, caller_repo_root)
+        query = reader_query(file, anchor(caller_repo_root))
         for lock, owner, form in locks:
             if reader_covers(query, form):
                 if await approved_override_for_lock(db, caller.session_id or "", lock):
