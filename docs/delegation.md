@@ -359,6 +359,45 @@ isolation keys are therefore passed as per-invocation config overrides. Without
 that, a child's ATS client falls back to the shared pointer and reports its
 *parent's* session as its own.
 
+### An IMPLEMENT child finishes by itself (#3800)
+
+A child may finish without its parent doing anything for it. Two things made
+that fail in practice until 2026-12-10, and each is now handled where it arose.
+
+**The child is its session from its first tool call.** The supervisor hands the
+child the capability for the session its delegation registered, in a private
+file. Until #3800 only `start_session` installed that capability into the
+calling client, so a child that did not call it first was answered "No active
+session" and its `complete_session` was refused. The MCP server now installs it
+at the first call, on the same proof `start_session` uses (the delegation names
+this session, the environment names it, the file holds its capability, and the
+server accepts that capability), and only for the one request caller a
+delegated MCP process is bound to. A second caller in that process is refused
+as before, and a context that did not arrive through a request gets nothing.
+
+**The child commits with direct git commands.** A sandboxed worker (Codex
+`workspace-write`) sees the repository's git directory read-only: in a linked
+worktree all of it lives outside the working root, and in a main checkout the
+worker protects `.git` itself. What lets a child commit is the worker's own
+command rules (on this machine `~/.codex/rules/default.rules` allows `git add`
+and `git commit`), which run those direct commands outside the sandbox, where
+the commit guard hook can also reach ATS. Git started from a script or another
+program stays inside the sandbox and fails with `index.lock: Read-only file
+system`. This is the same in a main checkout and in a linked worktree; the
+difference seen on 2026-12-10 was the form of the command, not the kind of
+checkout. The IMPLEMENT packet therefore tells the child the exact form
+(`delegation_packet.IMPLEMENT_WORKING_RULES`). ATS does not add the git
+directory to the child's writable set: that would let sandboxed commands write
+refs and objects while the commit guard, run inside the same sandbox, could not
+reach the server.
+
+**Its locks go to the parent, and the clients say so.** When the child of an
+IMPLEMENT delegation is completed by its owner, the server hands its live locks
+to the delegating session in the same transaction. `complete_session` and
+`ats session complete` report "N lock(s) handed to parent session ..." instead
+of "locks released", and `ats delegate` reports a handoff the server had
+already done when the child completed itself before the supervisor.
+
 ## Example
 
 ```

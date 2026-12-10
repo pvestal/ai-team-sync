@@ -1780,8 +1780,69 @@ async def _delegation_child(client) -> str | None:
         return None
 
 
+async def _prove_delegated_child(client) -> tuple[str, str] | None:
+    """(child session id, its capability) when this delegated process proves it
+    holds the row its delegation registered; None otherwise.
+
+    The delegation/session pair is public (GET /api/delegations), so it names
+    the child but proves nothing. Possession of the row's capability, which
+    only the supervisor received and handed to this child privately, is the
+    proof, and the server checks it.
+    """
+    from ai_team_sync import session_pointer as sp
+    bound = await _delegation_child(client)
+    env_sid = (os.environ.get("ATS_SESSION_ID") or "").strip()
+    capability = sp.load_delegated_capability()
+    if not (bound and bound == env_sid and capability and capability[0] == bound):
+        return None
+    try:
+        probe = await client.get(
+            f"{SERVER_URL}/api/sessions/{bound}/messages",
+            params={"limit": 1},
+            headers={"X-ATS-Approval-Token": capability[1]})
+    except Exception:  # noqa: BLE001 — unproven means refused
+        return None
+    return (bound, capability[1]) if probe.status_code == 200 else None
+
+
+async def _adopt_delegated_session() -> None:
+    """A delegated child acts as the session its delegation registered from its
+    FIRST tool call, without having to call start_session (#3800).
+
+    Measured 2026-12-10 on 1033de7: a Codex IMPLEMENT child's first call
+    (get_decision_history) answered "No active session", and its
+    complete_session was refused for a missing capability, because only
+    start_session installed the supervisor's capability into the caller's
+    context. The child then finished through the command line or not at all.
+
+    The same proof as start_session, for the same single caller: only the
+    request caller this delegated process is bound to
+    (caller_context.is_delegated_process_caller), only while that caller has no
+    session of its own yet, and never again once that row was recorded
+    completed or revoked here. Anything unproven changes nothing, so the call
+    proceeds exactly as before.
+    """
+    if not (os.environ.get("ATS_DELEGATION") or "").strip():
+        return
+    if not caller_ctx.is_delegated_process_caller(caller_ctx.bound_caller()):
+        return
+    if _default_session_id():
+        return
+    env_sid = (os.environ.get("ATS_SESSION_ID") or "").strip()
+    if not env_sid or _states().get(env_sid):
+        return
+    try:
+        async with _ats_http(timeout=5.0) as client:
+            proven = await _prove_delegated_child(client)
+    except Exception:  # noqa: BLE001 — adoption is never a reason to fail a call
+        return
+    if proven:
+        _remember_in_process(*proven)
+
+
 async def _call_tool_impl(name: str, arguments: dict[str, Any]) -> list[TextContent]:
     """Handle MCP tool calls."""
+    await _adopt_delegated_session()
     # Identity AND where it came from. A read may use any of it; a mutation may
     # not use the shared pointer (see mutation_refusal).
     active_session_id, identity_source = resolve_identity()
@@ -2028,21 +2089,8 @@ async def _call_tool_impl(name: str, arguments: dict[str, Any]) -> list[TextCont
                 # capability, which only the supervisor received and handed to
                 # this child privately, is the proof, and the server checks it.
                 if (os.environ.get("ATS_DELEGATION") or "").strip():
-                    from ai_team_sync import session_pointer as sp
-                    bound = await _delegation_child(client)
                     env_sid = (os.environ.get("ATS_SESSION_ID") or "").strip()
-                    capability = sp.load_delegated_capability()
-                    proven = False
-                    if bound and bound == env_sid and capability \
-                            and capability[0] == bound:
-                        try:
-                            probe = await client.get(
-                                f"{SERVER_URL}/api/sessions/{bound}/messages",
-                                params={"limit": 1},
-                                headers={"X-ATS-Approval-Token": capability[1]})
-                            proven = probe.status_code == 200
-                        except Exception:  # noqa: BLE001 — unproven means refused
-                            proven = False
+                    proven = await _prove_delegated_child(client)
                     if not proven:
                         return [TextContent(type="text", text=(
                             "❌ Session start refused: this process is a delegated "
@@ -2051,7 +2099,8 @@ async def _call_tool_impl(name: str, arguments: dict[str, Any]) -> list[TextCont
                             f"{env_sid or '(none)'} (binding or capability missing). "
                             "A delegated child never opens a second session; return "
                             "to your parent."))]
-                    _remember_in_process(bound, capability[1])
+                    bound = proven[0]
+                    _remember_in_process(*proven)
                     msg = (f"✅ Delegated session already open: {bound}\n"
                            f"Delegation: {os.environ['ATS_DELEGATION']}\n"
                            "No new session was created; this process acts as the "
@@ -3200,8 +3249,11 @@ async def _call_tool_impl(name: str, arguments: dict[str, Any]) -> list[TextCont
                 ]
                 if target.conflict:
                     lines += ["", f"  ⚠ {target.conflict}"]
+                from ai_team_sync.delegation import completion_locks_line
+                locks_line = completion_locks_line(after.get("lock_handoff"),
+                                                   released="All locks released.")
                 lines += ["", f"  Summary: {summary}", "",
-                          "  All locks released. Team has been notified."]
+                          f"  {locks_line} Team has been notified."]
 
                 # The capability is KEPT, in memory and in this client's file: a
                 # completed sender may still readdress its unread direct message

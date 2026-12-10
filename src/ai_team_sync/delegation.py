@@ -115,3 +115,24 @@ def child_env(base: dict[str, str], *, delegation_id: str, child_session_id: str
         "ATS_AGENT": f"{worker}:delegate",
     })
     return env
+
+
+def completion_locks_line(lock_handoff: object, *, released: str = "Locks released.") -> str:
+    """One sentence saying what happened to a completed session's locks (#3800).
+
+    `lock_handoff` is the completion response's field: None for an ordinary
+    session, {parent_session_id, count, reason} for the child of an IMPLEMENT
+    delegation completed by its owner. Both clients printed "locks released"
+    for every completion, which was false for a child whose locks the server
+    had just handed to its parent (seen live 2026-12-10).
+    """
+    if not isinstance(lock_handoff, dict):
+        return released
+    count, parent = lock_handoff.get("count"), lock_handoff.get("parent_session_id")
+    if isinstance(count, int) and not isinstance(count, bool) and count > 0 and parent:
+        return (f"{count} lock(s) handed to parent session {parent}, which holds them "
+                f"now; any other lock of this session was released.")
+    reason = " ".join(str(lock_handoff.get("reason") or "").split())
+    return ("Locks released; none was handed to the delegation's parent"
+            + (f" ({reason[:200]})." if reason else "."))
+

@@ -126,6 +126,41 @@ def _handoff_child_locks(server: str, child_id: str, parent_session: str,
         return 0, "unreadable reply"
 
 
+def _already_handed_note(server: str, child_id: str, parent_session: str) -> str:
+    """What to tell the supervisor's reader when the transfer found nothing to
+    move, or '' when there is nothing to say (#3800).
+
+    A child that completed its own session had its locks handed to the parent
+    by the server inside that completion. `ats delegate` then printed nothing,
+    so its output did not say where the delegated files' locks were. Read-only:
+    the child's status, and the parent's locks the server marked as transferred
+    from this child. A lock merged into one the parent already held carries no
+    such mark, so zero is reported as "check", never as "released".
+    """
+    try:
+        with httpx.Client(timeout=15) as c:
+            child = c.get(f"{server}/api/sessions/{child_id}")
+            if child.status_code != 200 or child.json().get("status") != "completed":
+                return ""
+            locks = c.get(f"{server}/api/locks")
+            rows = locks.json() if locks.status_code == 200 else None
+    except (httpx.HTTPError, ValueError):
+        return ""
+    if not isinstance(rows, list):
+        return ""
+    mark = f"transferred from session {child_id}"
+    held = sum(1 for row in rows if isinstance(row, dict)
+               and row.get("session_id") == parent_session
+               and mark in str(row.get("reason") or ""))
+    if held:
+        return (f"{held} lock(s) of the child are held by parent session {parent_session}: "
+                f"the server handed them over when the child completed its own session.")
+    return (f"note: the child completed its own session before the supervisor, and none of "
+            f"parent session {parent_session}'s locks is marked as handed over from it "
+            f"(released at its completion, or merged into locks the parent already held). "
+            f"Check the parent's locks before committing the child's work.")
+
+
 def _reject_delegation(server: str, delegation_id: str, parent_session: str,
                        verdict: str) -> bool:
     """Close a delegation as rejected by its parent; True when ATS confirmed (#3843)."""
@@ -413,9 +448,11 @@ def session_complete(summary, session_id):
     # some other row would strand this process's own id.
     if not session_id or session_id == default_pointer_id:
         _clear_active_session()
+    from ai_team_sync.delegation import completion_locks_line
     click.echo(f"Session completed: {after.get('id')} "
                f"(agent {after.get('agent')}, status {after.get('status')}, "
-               f"completed_at {after.get('completed_at')}). Locks released.")
+               f"completed_at {after.get('completed_at')}). "
+               f"{completion_locks_line(after.get('lock_handoff'))}")
 
 
 @session.command("list")
@@ -1347,6 +1384,10 @@ def delegate(parent_task, parent_session, worker, mode, scope, repo, objective,
                 click.echo(f"{moved} lock(s) of the child handed to parent session "
                            f"{parent_session} (no unclaimed interval); the parent holds "
                            f"them until it releases them or completes.", err=True)
+            else:
+                handed = _already_handed_note(server, child_id, parent_session)
+                if handed:
+                    click.echo(handed, err=True)
         problem = _finalize_child(server, child_id, child_approval_token,
                                   f"delegated {mode}: {objective[:120]}")
         # Set only once the attempt returned (Codex 45dcfbde C3): a Ctrl-C while

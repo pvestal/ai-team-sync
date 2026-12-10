@@ -47,6 +47,38 @@ class MissingTaskAuthority(RuntimeError):
     """
 
 
+# What an IMPLEMENT child has to know to finish WITHOUT its parent (#3800).
+# Measured 2026-12-10 with real Codex children: one that ran `git add` and
+# `git commit` as direct shell commands committed from a linked worktree; one
+# that ran git from a Python script got "index.lock: Read-only file system" and
+# left its work for the parent to commit. A sandboxed worker's direct git
+# commands are the only ones allowed to write the repository's git directory
+# (the worker's own command rules decide that, not ATS), and they are also the
+# only ones under which the commit guard hook can reach ATS. So the packet says
+# which form to use instead of leaving the child to find out. Nothing here
+# widens what a child may write: hooks, git config and other branches stay as
+# the sandbox leaves them.
+IMPLEMENT_WORKING_RULES: tuple[str, ...] = (
+    "HOW TO FINISH THIS DELEGATION YOURSELF",
+    "  - Your ATS session already exists: the delegation registered it and it",
+    "    holds the locks on your SCOPE. The ATS tools act as that session from",
+    "    your first call. Do not start another session.",
+    "  - Commit your own work on the branch checked out where you were launched,",
+    "    whether that is a main checkout or a linked worktree. Run",
+    "        git add -- <files>",
+    "        git commit -m \"<message>\" -- <files>",
+    "    as plain shell commands (each on its own, or joined with &&). Do not run",
+    "    git from a script or another program, and never with --no-verify: only",
+    "    direct git commands may write the repository's git directory, and the",
+    "    commit guard has to run.",
+    "  - If a direct git commit is refused, quote the refusal exactly, leave the",
+    "    change uncommitted and say which files belong to which commit.",
+    "  - When the work is done, call the ATS tool complete_session with a one-line",
+    "    summary. Your locks pass to the delegating session at that moment when",
+    "    the transfer rules allow it; otherwise they are released.",
+)
+
+
 def build_child_packet(*, mode: str, delegation: Mapping[str, Any],
                        objective: str, acceptance: str,
                        scope: Sequence[str] = (),
@@ -113,6 +145,9 @@ def build_child_packet(*, mode: str, delegation: Mapping[str, Any],
             "If the TASK AUTHORITY above and this OBJECTIVE disagree, say so "
             "plainly and stop; do not silently pick one.",
         ]
+
+    if mode == "IMPLEMENT":
+        lines += ["", *IMPLEMENT_WORKING_RULES]
 
     if mode == "VERIFY":
         # The supervisor records the verdict from this block alone (#3585);

@@ -233,6 +233,23 @@ def _bind_delegated_process(context: CallerContext) -> None:
         )
 
 
+def is_delegated_process_caller(context: CallerContext | None) -> bool:
+    """True when `context` is THE caller this delegated MCP process serves.
+
+    The delegated-capability file belongs to the whole process. It may be
+    installed into a caller's context without that caller asking for it
+    (start_session) only for the one caller the process was bound to by
+    `_bind_delegated_process`, which a real request does on arrival and which
+    refuses every second caller (#3800). A context that never arrived through
+    a request, or a process that is not a delegated child, is never that
+    caller.
+    """
+
+    delegation_id = (os.environ.get("ATS_DELEGATION") or "").strip()
+    return bool(delegation_id and context is not None
+                and _DELEGATION_CALLER == (delegation_id, context.key))
+
+
 def context_for_request(server: Any, base_agent: str) -> CallerContext:
     """Resolve the caller bucket for the current MCP request.
 
