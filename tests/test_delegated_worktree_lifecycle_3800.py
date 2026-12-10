@@ -20,17 +20,21 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+from types import SimpleNamespace
 
+import httpx
 import pytest
+from click.testing import CliRunner
 from httpx import AsyncClient
 
 import ai_team_sync.mcp.server as mcp
-from ai_team_sync import cli
+from ai_team_sync import cli, launch_spec
 from ai_team_sync.delegation import completion_locks_line
 from ai_team_sync.delegation_packet import IMPLEMENT_WORKING_RULES, build_child_packet
 from ai_team_sync.mcp import caller_context as cc
 from tests.test_delegated_start_session_adopts import (
     ROOT, _as_child, _bound_child, _rows, _wire)
+from tests.test_delegation_orphans_3843 import ARGS, _ats, _cli_harness
 from tests.test_hook_delivery_live import McpClient, live_ats  # noqa: F401
 from tests.test_multi_worktree_sessions_3913 import (  # noqa: F401  (fixtures)
     ATS, Rest, _delegated_child, _git, _run, governing_ats, world)
@@ -612,10 +616,51 @@ def test_supervisor_reports_the_marked_locks_and_nothing_about_when(monkeypatch)
 def test_supervisor_does_not_call_unmarked_locks_released(monkeypatch):
     note, _calls = _supervisor_sees(monkeypatch, DONE, [
         {"session_id": "parent", "pattern": "own.py", "reason": ""}])
-    assert note.startswith("note: the child session child was already completed when")
+    assert note.startswith("note: the follow-up lookup showed child session child as completed,")
     assert "check the parent's locks before committing" in note
     assert "may have been released" in note            # a possibility, not a fact
     assert "completed its own session" not in note     # who completed it is not known here
+
+
+@pytest.mark.parametrize("transfer_status,transfer_body", [
+    pytest.param(200, {"transferred": [], "merged": []}, id="completed-after-transfer"),
+    pytest.param(409, {"detail": {"error": "giver_not_live"}}, id="completed-before-transfer"),
+])
+def test_supervisor_reports_completion_at_lookup(monkeypatch, tmp_path,
+                                                 transfer_status, transfer_body):
+    calls = []
+    base_handler = _ats([])
+    child_path = "/api/sessions/child-3843"
+
+    def handler(request):
+        call = request.method, request.url.path
+        calls.append(call)
+        if call == ("POST", "/api/delegations"):
+            return httpx.Response(201, json={"id": "d-3843", "acceptance": "tests pass",
+                                             "parent_owner_session_id": "p-3843"})
+        if call == ("POST", "/api/locks/transfer"):
+            return httpx.Response(transfer_status, json=transfer_body)
+        if call == ("GET", child_path):
+            return httpx.Response(200, json={"status": "completed"})
+        if call == ("GET", "/api/locks"):
+            return httpx.Response(200, json=[])
+        return base_handler(request)
+
+    _cli_harness(monkeypatch, handler)
+    monkeypatch.setenv("ATS_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(launch_spec, "build_launch", lambda *args, **kwargs: SimpleNamespace(
+        argv=["true"], stdin=None, resolved_binary="/usr/bin/true", spec_version=1))
+
+    result = CliRunner().invoke(cli.cli, ARGS)
+
+    assert result.exit_code == 0, result.output
+    assert calls[-4:] == [("POST", "/api/locks/transfer"), ("GET", child_path),
+                          ("GET", "/api/locks"), ("PATCH", child_path)]
+    assert result.stderr.splitlines()[-1] == (
+        "note: the follow-up lookup showed child session child-3843 as completed, "
+        "and none of parent session p-3843's locks is marked as transferred from it. "
+        "The child's locks may have been released or merged into locks the parent already held. "
+        "Please check the parent's locks before committing the child's work.")
 
 
 @pytest.mark.parametrize("child", [

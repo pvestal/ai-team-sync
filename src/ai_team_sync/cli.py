@@ -130,9 +130,8 @@ def _already_handed_note(server: str, child_id: str, parent_session: str) -> str
     """What to tell the supervisor's reader when the transfer found nothing to
     move, or '' when there is nothing to say (#3800).
 
-    A child whose session is completed before the supervisor's transfer has
-    had its locks dealt with at that completion; `ats delegate` then printed
-    nothing, so its output did not say where the delegated files' locks were.
+    The session lookup happens after the transfer attempt, so a completed
+    status there does not establish the child's status at transfer time.
 
     Read-only, and it reports evidence only (review 69e60e0a, R6): the child's
     status, and how many of the parent's locks carry the server's mark
@@ -162,11 +161,11 @@ def _already_handed_note(server: str, child_id: str, parent_session: str) -> str
     if held:
         return (f"{held} lock(s) held by parent session {parent_session} are marked as "
                 f"transferred from the child session {child_id}.")
-    return (f"note: the child session {child_id} was already completed when the supervisor "
-            f"tried to hand its locks over, and none of parent session {parent_session}'s "
-            f"locks is marked as transferred from it. They may have been released at that "
-            f"completion or merged into locks the parent already held: check the parent's "
-            f"locks before committing the child's work.")
+    return (f"note: the follow-up lookup showed child session {child_id} as completed, "
+            f"and none of parent session {parent_session}'s locks is marked as transferred "
+            f"from it. The child's locks may have been released or merged into locks the "
+            f"parent already held. Please check the parent's locks before committing the "
+            f"child's work.")
 
 
 def _reject_delegation(server: str, delegation_id: str, parent_session: str,
