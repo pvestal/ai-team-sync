@@ -23,7 +23,10 @@ import pytest
 
 from ai_team_sync import git_hook_install as ghi
 from tests.test_commit_guard_live import _cache_dir
-from tests.test_hook_delivery_live import live_ats  # noqa: F401  (fixture)
+import socket
+import time
+
+import httpx
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "src"
@@ -69,14 +72,18 @@ class World:
                 _git(repo, "worktree", "add", "-q", "-b", f"fix/{name}-{wt}", str(path),
                      env=self.base_env)
                 self.worktrees[f"{name}-{wt}"] = path
-        config = tmp_path / "operator.toml"
-        roots = ", ".join(f'"{r}"' for r in self.repos.values())
-        config.write_text(f"[governance]\nrepositories = [{roots}]\n")
+        config = self.config = tmp_path / "operator.toml"
+        self.govern(self.repos.values())
         self.state = tmp_path / "state"
         self.state.mkdir(mode=0o700)
         self.base_env.update(ATS_SERVER_URL=url, ATS_OPERATOR_CONFIG=str(config),
                              ATS_STATE_DIR=str(self.state),
                              ATS_COMMIT_GUARD_AUDIT_LOG=str(tmp_path / "audit.log"))
+
+    def govern(self, roots):
+        """Which repositories the operator governs, for the server and the hooks."""
+        listed = ", ".join(f'"{r}"' for r in roots)
+        self.config.write_text(f"[governance]\nrepositories = [{listed}]\n")
 
     def env(self, cid=CID, **extra):
         e = dict(self.base_env, ATS_AGENT="claude-code")
@@ -117,8 +124,49 @@ class World:
 
 
 @pytest.fixture
-def world(live_ats, tmp_path):  # noqa: F811
-    url, client, server_env = live_ats
+def governing_ats(tmp_path):
+    """tests.test_hook_delivery_live.live_ats, with the SERVER reading the same
+    operator config the hooks read (tmp_path/operator.toml, written by World):
+    the server's own governed-repository rules (#3581: a claim must name real
+    files) apply to the test repositories as they do to the real ones."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    url = f"http://127.0.0.1:{port}"
+    (tmp_path / "operator.toml").write_text("[governance]\nrepositories = []\n")
+    # os.environ as conftest left it: ECHO_BRAIN_URL is the tripwire and
+    # ATS_EMIT_COMPLETION=0, so this server sends nothing toward Echo (#3537).
+    env = dict(os.environ, PYTHONPATH=str(SOURCE),
+               ATS_OPERATOR_CONFIG=str(tmp_path / "operator.toml"),
+               DATABASE_URL=f"sqlite+aiosqlite:///{tmp_path / 'ats.db'}",
+               SLACK_WEBHOOK_URL="", TELEGRAM_BOT_TOKEN="", TELEGRAM_CHAT_ID="")
+    assert env.get("ATS_EMIT_COMPLETION") == "0"
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import uvicorn; from ai_team_sync.server import app; "
+         f"uvicorn.run(app, host='127.0.0.1', port={port}, proxy_headers=False, log_level='error')"],
+        cwd=tmp_path, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        for _ in range(100):
+            if proc.poll() is not None:
+                pytest.fail("temporary ATS server exited during startup")
+            try:
+                if httpx.get(url + "/health", timeout=0.2).status_code == 200:
+                    break
+            except httpx.HTTPError:
+                pass
+            time.sleep(0.05)
+        else:
+            pytest.fail("temporary ATS server did not become healthy")
+        with httpx.Client(base_url=url, timeout=30) as client:
+            yield url, client, env
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
+@pytest.fixture
+def world(governing_ats, tmp_path):
+    url, client, server_env = governing_ats
     base = Path(tempfile.mkdtemp(prefix="ats-3913-", dir=_cache_dir()))
     try:
         yield World(url, client, server_env["DATABASE_URL"].split(":///", 1)[1], base, tmp_path)
@@ -159,6 +207,27 @@ def test_incident_sequence_commit_in_first_repo_after_starting_a_session_in_the_
     assert done.returncode == 0, done.stderr
     assert world.row("select session_id from commit_records") == [(echo_sid,)], studio_sid
     assert world.locks(echo_sid) == ["src/a.py"]
+
+
+def test_a_new_package_that_exists_only_in_the_worktree_can_be_claimed_and_committed(world):
+    """An anchored session is refused a pattern that names no real file or
+    directory (#3581). A directory created in a linked worktree counts: the
+    work is claimed where it is done, without touching the main checkout."""
+    wt = world.worktrees["echo-wt1"]
+    (wt / "newpkg").mkdir()
+    (wt / "newpkg" / "mod.py").write_text("x = 1\n")
+    sid = world.start(wt, "newpkg/mod.py")
+    assert world.session(sid)["repo_root"] == world.repos["echo"]
+    env = world.env(CID)
+    _git(wt, "add", "newpkg/mod.py", env=env)
+    done = _git(wt, "commit", "-m", "new package", env=env, check=False)
+    assert done.returncode == 0, done.stderr
+    assert not (Path(world.repos["echo"]) / "newpkg").exists()
+    # A path that exists nowhere is still refused, and says where it looked.
+    refused = world.start(wt, "nowhere/else.py", check=False)
+    assert not isinstance(refused, str), "a pattern naming nothing was accepted"
+    assert refused.returncode != 0 and "nowhere" in refused.stderr
+    assert world.repos["echo"] in refused.stderr
 
 
 def test_two_independent_sessions_commit_non_conflicting_work_in_two_worktrees(world):
@@ -280,9 +349,6 @@ def test_transfer_leaves_no_interval_in_which_a_third_session_can_take_the_path(
     least 30 transfers. None is ever granted. (Completing the holder and
     re-taking the lock from the other session grants it: see the next test.)"""
     import threading
-    import time
-
-    import httpx
 
     rest = Rest(world)
     a = rest.session("claude-code:aaaaaaaa", "echo", ["src/shared.py"], lock_mode="exclusive")
@@ -396,7 +462,9 @@ def test_transfer_refusals_change_nothing_and_say_why(world, case):
 def test_transfer_onto_a_lane_the_receiver_already_holds_leaves_one_row(world):
     """One live row per lane per session (#2765): when the receiver already
     holds the lane at least as strongly, the giver's row is dropped in the same
-    transaction and reported as merged."""
+    transaction and reported as merged. (Reachable only outside a governed
+    repository: a governed one refuses the overlapping claim in the first place.)"""
+    world.govern([])
     rest = Rest(world)
     giver = rest.session("claude-code:aaaaaaaa", "echo", ["src/a.py", "src/b.py"])
     receiver = rest.session("claude-code:aaaaaaaa", "echo")
