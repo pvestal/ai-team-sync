@@ -422,5 +422,12 @@ metadata directory under `<git dir>/worktrees` is not writable by the committing
 account, gc prints `cannot lock ref 'worktrees/<id>/HEAD' ... Permission denied`,
 `fatal: failed to run reflog`, `error: task 'gc' failed` on every commit. The
 post-commit hook then prints that the commit SUCCEEDED, names the directories
-and their owner, and states the repair: the owning account prunes its stale
-worktree entries. It is never repaired by changing permissions on the repository.
+and their owner, and states the repair by name: the owning account deletes
+exactly its stale metadata directories (the hook says which have no checkout
+left). It is never repaired by changing permissions on the repository, and never
+by `git worktree prune` run as another account: to an account that cannot
+traverse a live worktree's parent directory the checkout looks missing, and
+prune deletes its registration. On 2026-12-10 pruning two stale entries of
+/opt/tower-echo-brain as the service account also removed three live
+registrations of scratch worktrees under another account's private directory;
+they were rebuilt by hand from their commits.

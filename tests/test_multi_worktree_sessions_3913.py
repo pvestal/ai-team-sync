@@ -710,7 +710,9 @@ def test_commit_that_succeeds_before_a_maintenance_failure_is_reported_as_a_succ
     said = done.stderr
     assert f"commit {head[:8]} SUCCEEDED" in said
     assert "MAINTENANCE failure, not a commit failure" in said
-    assert admin.name in said and "worktree prune" in said and "Do not chmod" in said
+    assert f"deletes exactly these directories in {admin.parent}: {admin.name}" in said
+    assert "Do NOT run `git worktree prune` as another account" in said
+    assert "do not chmod" in said
     assert said.index("Permission denied") < said.index("SUCCEEDED")
 
 
@@ -721,24 +723,76 @@ def test_no_maintenance_notice_when_worktree_metadata_is_writable(world):
     assert "SUCCEEDED" not in done.stderr and "task 'gc' failed" not in done.stderr
 
 
-def test_maintenance_completes_after_the_owner_prunes_its_stale_worktree(world):
-    """The repair is the owner removing its stale entry (`git worktree prune`),
-    not a permission change on the repository. Afterwards gc completes."""
+def test_maintenance_completes_after_the_stale_entry_alone_is_removed(world):
+    """The repair is the owner deleting its one stale metadata directory, not a
+    permission change on the repository and not a prune. Afterwards gc
+    completes, and every other worktree is still registered."""
     world.start(world.worktrees["echo-wt1"], "src/a.py")
     admin = _break_worktree_metadata(world)
     env = world.env(CID)
     _git(world.repos["echo"], "config", "gc.auto", "1", env=env)
     broken = _git(world.repos["echo"], "gc", "--auto", env=env, check=False)
     assert broken.returncode != 0 and "Permission denied" in broken.stderr
-    # As the owning account (here: restore the owner's write bit, then prune).
+    before = _git(world.repos["echo"], "worktree", "list", env=env).stdout
+    # As the owning account (here: the owner's write bit restored): that ONE directory.
     os.chmod(admin, 0o755)
-    _git(world.repos["echo"], "worktree", "prune", env=env)
-    assert not admin.exists()
+    shutil.rmtree(admin)
+    after = _git(world.repos["echo"], "worktree", "list", env=env).stdout
+    assert str(world.worktrees["echo-wt1"]) in after
+    assert len(after.splitlines()) == len(before.splitlines()) - 1
     fixed = _git(world.repos["echo"], "gc", "--auto", env=env, check=False)
     assert fixed.returncode == 0 and "Permission denied" not in fixed.stderr, fixed.stderr
     done = world.edit_commit("echo-wt1", "src/a.py")
     assert done.returncode == 0 and "task 'gc' failed" not in done.stderr, done.stderr
     assert "SUCCEEDED" not in done.stderr
+
+
+def test_prune_by_an_account_that_cannot_see_a_live_worktree_would_delete_its_registration(world):
+    """Why the repair never says `git worktree prune`: to an account that
+    cannot traverse a live worktree's parent directory (another account's
+    private scratch directory) the checkout looks missing, and prune removes
+    its registration. Reproduced with one account by taking the search bit off
+    the parent. Measured live on 2026-12-10: three registrations lost this way."""
+    env = world.env(CID)
+    private = world.base / "private"
+    private.mkdir()
+    _git(world.repos["echo"], "worktree", "add", "-q", "--detach", str(private / "scratch"),
+         env=env)
+    assert _git(world.repos["echo"], "worktree", "prune", "--dry-run", "-v",
+                env=env).stderr.strip() == ""
+    os.chmod(private, 0o000)
+    try:
+        would = _git(world.repos["echo"], "worktree", "prune", "--dry-run", "-v", env=env)
+    finally:
+        os.chmod(private, 0o755)
+    assert "Removing worktrees/scratch" in would.stdout + would.stderr
+
+
+def test_maintenance_note_tells_a_stale_entry_from_a_live_one(tmp_path):
+    from ai_team_sync.hooks import commit_guard as cg
+
+    common = tmp_path / "repo" / ".git"
+    live_checkout = tmp_path / "live-wt"
+    live_checkout.mkdir()
+    (live_checkout / ".git").write_text("gitdir: x\n")
+    for name, pointer in (("stale-one", tmp_path / "gone" / ".git"),
+                          ("live-one", live_checkout / ".git"), ("writable", tmp_path / "w")):
+        admin = common / "worktrees" / name
+        admin.mkdir(parents=True)
+        (admin / "gitdir").write_text(f"{pointer}\n")
+    for name in ("stale-one", "live-one"):
+        os.chmod(common / "worktrees" / name, 0o555)
+    try:
+        blockers = cg.maintenance_blockers(common)
+        note = cg.maintenance_note("abcdef1234", str(common), str(tmp_path / "repo"), blockers)
+    finally:
+        for name in ("stale-one", "live-one"):
+            os.chmod(common / "worktrees" / name, 0o755)
+    assert [(b[0], b[3]) for b in blockers] == [("live-one", True), ("stale-one", False)]
+    assert "commit abcdef12 SUCCEEDED" in note
+    assert f"deletes exactly these directories in {common / 'worktrees'}: stale-one" in note
+    assert f"Repair (live-one: a live checkout at {live_checkout})" in note
+    assert "Do NOT run `git worktree prune` as another account" in note
 
 
 # --- pure rules ----------------------------------------------------------------------------

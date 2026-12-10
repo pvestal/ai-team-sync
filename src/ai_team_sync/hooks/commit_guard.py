@@ -454,9 +454,10 @@ def committing_session(pointer_sid: str | None, root: str, paths: list[str],
 
 # --- git maintenance after the commit (#3913) ---------------------------------
 
-def maintenance_blockers(common_dir: str | os.PathLike) -> list[tuple[str, str]]:
-    """(worktree id, owning account) for each linked-worktree metadata directory
-    under `<common_dir>/worktrees` that this account cannot write.
+def maintenance_blockers(common_dir: str | os.PathLike) -> list[tuple[str, str, str, bool]]:
+    """(worktree id, owning account, checkout path, checkout exists) for each
+    linked-worktree metadata directory under `<common_dir>/worktrees` that this
+    account cannot write.
 
     git runs its automatic maintenance after the commit is complete (and, in
     git 2.43, before the post-commit hook). `git gc`
@@ -464,8 +465,11 @@ def maintenance_blockers(common_dir: str | os.PathLike) -> list[tuple[str, str]]
     `worktrees/<id>/` directory; one directory another account created without
     group write makes that step fail with "cannot lock ref 'worktrees/<id>/HEAD'
     ... Permission denied / fatal: failed to run reflog / error: task 'gc'
-    failed" on every commit, although the commit itself succeeded. Never raises."""
-    out: list[tuple[str, str]] = []
+    failed" on every commit, although the commit itself succeeded.
+
+    "checkout exists" is this account's view of the path the entry's `gitdir`
+    file names: False means the registration is stale. Never raises."""
+    out: list[tuple[str, str, str, bool]] = []
     try:
         entries = sorted(os.scandir(os.path.join(common_dir, "worktrees")),
                          key=lambda e: e.name)
@@ -486,26 +490,56 @@ def maintenance_blockers(common_dir: str | os.PathLike) -> list[tuple[str, str]]
             owner = pwd.getpwuid(uid).pw_name
         except (KeyError, ImportError):
             owner = f"uid {uid}"
-        out.append((entry.name, owner))
+        checkout, exists = "", True
+        try:
+            pointer = Path(entry.path, "gitdir").read_text().strip()
+            checkout = os.path.dirname(pointer) if pointer else ""
+            exists = bool(checkout) and os.path.lexists(pointer)
+        except OSError:
+            pass  # unreadable: not proven stale
+        out.append((entry.name, owner, checkout, exists))
     return out
 
 
 def maintenance_note(commit_hash: str, common_dir: str, root: str,
-                     blockers: list[tuple[str, str]]) -> str:
-    """What to print after a commit when git's maintenance cannot succeed."""
-    names = ", ".join(name for name, _owner in blockers[:5])
-    more = f" (+{len(blockers) - 5} more)" if len(blockers) > 5 else ""
-    owners = ", ".join(sorted({owner for _name, owner in blockers}))
-    return (
+                     blockers: list[tuple[str, str, str, bool]]) -> str:
+    """What to print after a commit when git's maintenance cannot succeed.
+
+    The repair names exact directories. It never says `git worktree prune`:
+    run by the owning account, prune also deletes the registration of every
+    LIVE worktree that account cannot see (a checkout under another account's
+    private directory looks missing to it). Measured 2026-12-10 on
+    /opt/tower-echo-brain: pruning two stale entries as the service account
+    removed three live registrations as well; they had to be rebuilt by hand."""
+    worktrees = os.path.join(common_dir, "worktrees")
+    owners = ", ".join(sorted({b[1] for b in blockers}))
+    stale = [b for b in blockers if not b[3]]
+    live = [b for b in blockers if b[3]]
+    lines = [
         f"{TAG} commit {commit_hash[:8]} SUCCEEDED and is in the repository. Separately, "
         f"git's automatic maintenance (gc) cannot write {len(blockers)} linked-worktree "
-        f"metadata director{'y' if len(blockers) == 1 else 'ies'} under "
-        f"{os.path.join(common_dir, 'worktrees')} owned by {owners}: {names}{more}.\n"
+        f"metadata director{'y' if len(blockers) == 1 else 'ies'} under {worktrees} "
+        f"owned by {owners}.",
         f"{TAG} Any \"cannot lock ref 'worktrees/...'\", \"failed to run reflog\" or "
         f"\"task 'gc' failed\" lines printed with this commit are that MAINTENANCE "
-        f"failure, not a commit failure: do not retry or amend the commit.\n"
-        f"{TAG} Repair: the owning account removes its stale worktree entries "
-        f"(`git -C {root} worktree prune` run as {owners}). Do not chmod the repository.")
+        f"failure, not a commit failure: do not retry or amend the commit.",
+    ]
+    if stale:
+        names = " ".join(b[0] for b in stale[:8]) + (
+            f" (+{len(stale) - 8} more)" if len(stale) > 8 else "")
+        lines.append(
+            f"{TAG} Repair ({len(stale)} stale: the checkout is gone): the owning account "
+            f"deletes exactly these directories in {worktrees}: {names}")
+    for name, owner, checkout, _exists in live[:8]:
+        lines.append(
+            f"{TAG} Repair ({name}: a live checkout at {checkout or '?'}): {owner} gives "
+            f"the group write access to that ONE directory, or removes its worktree "
+            f"(`git worktree remove`).")
+    lines.append(
+        f"{TAG} Do NOT run `git worktree prune` as another account (it also deletes the "
+        f"registrations of live worktrees that account cannot see), and do not chmod "
+        f"the repository.")
+    return "\n".join(lines)
 
 
 # --- is this hook the build the server is? (#3913) ----------------------------
