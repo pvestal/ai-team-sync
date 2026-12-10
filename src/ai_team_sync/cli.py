@@ -92,17 +92,15 @@ def _finalize_child(server: str, child_id: str, token: str, summary: str) -> str
 def _handoff_child_locks(server: str, child_id: str, parent_session: str,
                          token: str) -> tuple[int, str]:
     """Hand a finished IMPLEMENT child's live locks to its parent in one
-    transaction (#3913), with the child's own capability, BEFORE the child is
-    completed. Completing the child releases its locks; the parent, which
-    reviews and usually commits the child's work, would otherwise have to
-    re-take them afterwards, with the files unclaimed in between.
+    transaction (#3913), with the child's own capability. If the child already
+    completed, the server handled its locks during completion (#3800).
 
     The server moves locks only between sessions with IDENTICAL stored anchors.
     A child launched with --repo <linked worktree> is anchored to that project's
     main checkout (#3800), as its parent is, so the handoff holds for it too.
 
     (locks now held by the parent, problem). A problem never stops
-    finalization: the child is then completed as before and its locks released."""
+    finalization, which gives the server another opportunity to hand off."""
     try:
         with httpx.Client(timeout=30) as c:
             r = c.post(f"{server}/api/locks/transfer",
@@ -114,6 +112,9 @@ def _handoff_child_locks(server: str, child_id: str, parent_session: str,
     if r.status_code != 200:
         try:
             detail = r.json().get("detail")
+            if r.status_code == 409 and isinstance(detail, dict) \
+                    and detail.get("error") == "giver_not_live":
+                return 0, ""  # Completion may already have moved the locks.
             why = detail.get("message") if isinstance(detail, dict) else str(detail)
         except ValueError:
             why = r.text
@@ -1339,10 +1340,9 @@ def delegate(parent_task, parent_session, worker, mode, scope, repo, objective,
             moved, handoff_problem = _handoff_child_locks(
                 server, child_id, parent_session, child_approval_token)
             if handoff_problem:
-                click.echo(f"note: the child's locks were NOT handed to parent session "
-                           f"{parent_session} ({handoff_problem}); they are released when "
-                           f"the child completes, so re-take them before committing its "
-                           f"work.", err=True)
+                click.echo(f"note: could not confirm the handoff to parent session "
+                           f"{parent_session} ({handoff_problem}). Check the parent's "
+                           f"locks before committing the child's work.", err=True)
             elif moved:
                 click.echo(f"{moved} lock(s) of the child handed to parent session "
                            f"{parent_session} (no unclaimed interval); the parent holds "

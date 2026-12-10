@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import weakref
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -302,15 +303,21 @@ async def transfer_locks(body: LockTransfer, request: Request,
       read under its own anchor only, so moving one changes whom it answers;
     * all or nothing: any refusal changes no row.
     """
-    from ai_team_sync.git_utils import shared_repo_root
-    from ai_team_sync.routers.sessions import _require_session_capability
-    from ai_team_sync.scope_paths import canonical_root
+    async with acquisition_guard(db):
+        result = await _move_locks(db, body, request)
+        await db.commit()
+    return result
+
+
+async def _move_locks(db: AsyncSession, body: LockTransfer, request: Request) -> LockTransferResult:
+    """Validate and move locks under the caller's acquisition guard and transaction."""
+    from ai_team_sync.routers.sessions import _require_session_capability, stored_anchor
 
     if body.from_session_id == body.to_session_id:
         raise _transfer_refusal(422, "same_session",
                                 "from_session_id and to_session_id are the same session")
-    giver = await db.get(Session, body.from_session_id)
-    receiver = await db.get(Session, body.to_session_id)
+    giver = await db.get(Session, body.from_session_id, populate_existing=True)
+    receiver = await db.get(Session, body.to_session_id, populate_existing=True)
     if giver is None or receiver is None:
         missing = body.from_session_id if giver is None else body.to_session_id
         raise _transfer_refusal(404, "session_not_found", f"session {missing} is not known to ATS",
@@ -337,154 +344,148 @@ async def transfer_locks(body: LockTransfer, request: Request,
                 f"part of its authority and are read under its own anchor. Nothing was "
                 f"transferred", session_id=s.id)
 
-    def _stored(s: Session) -> str:
-        return canonical_root(s.repo_root or "")
-
-    def _roots() -> tuple[str, str]:
-        return _stored(giver), _stored(receiver)
-
-    async with acquisition_guard(db):
-        await db.refresh(giver)
-        await db.refresh(receiver)
-        if giver.status not in ("active", "paused"):
+    if giver.status not in ("active", "paused"):
+        raise _transfer_refusal(
+            409, "giver_not_live",
+            f"session {giver.id} is '{giver.status}' and no longer holds live locks",
+            session_id=giver.id)
+    if receiver.status != "active":
+        raise _transfer_refusal(
+            409, "receiver_not_active",
+            f"session {receiver.id} is '{receiver.status}', not active; a claim is handed "
+            f"only to a session that is working. Resume it or name another session",
+            session_id=receiver.id)
+    # Worktree detection uses the stored string. Even whitespace that the
+    # lexical reader ignores can change whether that root maps to main.
+    giver_root, receiver_root = giver.repo_root or "", receiver.repo_root or ""
+    if giver_root != receiver_root:
+        giver_main = stored_anchor(giver_root)
+        receiver_main = stored_anchor(receiver_root)
+        if giver_main.rstrip("/") == receiver_main.rstrip("/") and (
+                giver_main != giver_root or receiver_main != receiver_root):
+            odd = receiver if receiver_main != receiver_root else giver
+            odd_root = receiver_root if odd is receiver else giver_root
             raise _transfer_refusal(
-                409, "giver_not_live",
-                f"session {giver.id} is '{giver.status}'; its locks were already released, "
-                f"so there is nothing to transfer", session_id=giver.id)
-        if receiver.status != "active":
-            raise _transfer_refusal(
-                409, "receiver_not_active",
-                f"session {receiver.id} is '{receiver.status}', not active; a claim is handed "
-                f"only to a session that is working. Resume it or name another session",
-                session_id=receiver.id)
-        giver_root, receiver_root = _roots()
-        # A lock is PLACED by its holder's stored root: every reader puts the
-        # relative pattern under that exact string, and a caller is answered for
-        # the root IT asks with. Moving a row between two different stored roots
-        # therefore always changes who the lock answers to:
-        #   * main checkout -> linked-worktree anchor: the commit guard, which
-        #     asks about the main checkout, stops seeing it (review 44eef7d0);
-        #   * linked-worktree anchor -> main checkout: a caller asking with the
-        #     linked worktree as its root, blocked until then, is cleared
-        #     (confirmation bfb28337).
-        # So a transfer needs IDENTICAL stored roots. Two sessions of one
-        # project anchored differently (one to a linked-worktree path, as a
-        # delegated child launched with --repo <worktree> is) are refused, and
-        # told which anchor each has.
-        if giver_root != receiver_root:
-            giver_main = shared_repo_root(giver_root) if giver_root else ""
-            receiver_main = shared_repo_root(receiver_root) if receiver_root else ""
-            if giver_root and receiver_root and giver_main == receiver_main:
-                odd = receiver if receiver_main != receiver_root else giver
-                odd_root = receiver_root if odd is receiver else giver_root
-                raise _transfer_refusal(
-                    409, ("receiver_anchored_to_linked_worktree" if odd is receiver
-                          else "giver_anchored_to_linked_worktree"),
-                    f"session {odd.id} is anchored to the linked worktree {odd_root}, the "
-                    f"other session to its repository {giver_main}. A lock is placed by "
-                    f"its holder's anchor and answers callers that ask with that anchor, so "
-                    f"moving it between the two would stop it protecting the file from one "
-                    f"side or the other. Nothing was transferred. Transfer between sessions "
-                    f"that are both anchored to {giver_main} (start_session with repo_root "
-                    f"{giver_main}; `ats session start` anchors there from any worktree)",
-                    from_repo_root=giver_root, to_repo_root=receiver_root)
-            raise _transfer_refusal(
-                409, "different_repository",
-                f"session {giver.id} is anchored to {giver_root or '<unanchored>'} and "
-                f"session {receiver.id} to {receiver_root or '<unanchored>'}. A lock "
-                f"pattern is relative to its session's repository, so it cannot be "
-                f"carried into another one; transfer to a session anchored to "
-                f"{giver_root or 'the same (unanchored) scope'}",
+                409, ("receiver_anchored_to_linked_worktree" if odd is receiver
+                      else "giver_anchored_to_linked_worktree"),
+                f"session {odd.id} is anchored to the linked worktree {odd_root}, the "
+                f"other session to its repository {giver_main}. A lock is placed by "
+                f"its holder's anchor and answers callers that ask with that anchor, so "
+                f"moving it between the two would stop it protecting the file from one "
+                f"side or the other. Nothing was transferred. Transfer between sessions "
+                f"that are both anchored to {giver_main} (start_session with repo_root "
+                f"{giver_main}; `ats session start` anchors there from any worktree)",
                 from_repo_root=giver_root, to_repo_root=receiver_root)
+        raise _transfer_refusal(
+            409, "different_repository",
+            f"session {giver.id} is anchored to {giver_root or '<unanchored>'} and "
+            f"session {receiver.id} to {receiver_root or '<unanchored>'}. A lock "
+            f"pattern is relative to its session's repository, so it cannot be "
+            f"carried into another one; transfer to a session anchored to "
+            f"{giver_root or 'the same (unanchored) scope'}",
+            from_repo_root=giver_root, to_repo_root=receiver_root)
 
-        now = datetime.now(timezone.utc)
-        rows = (await db.execute(
-            select(ScopeLock).where(ScopeLock.session_id == giver.id))).scalars().all()
-        live = [r for r in rows if _aware(r.expires_at) > now or r.mode == "exclusive"]
-        wanted = [lane_key(p, giver_root) for p in body.patterns]
-        if wanted:
-            by_lane: dict[str, list[ScopeLock]] = {}
-            for r in live:
-                by_lane.setdefault(lane_key(r.pattern, giver_root), []).append(r)
-            missing_lanes = [p for p, lane in zip(body.patterns, wanted) if lane not in by_lane]
-            if missing_lanes:
-                raise _transfer_refusal(
-                    409, "pattern_not_held",
-                    f"session {giver.id} holds no live lock on: {', '.join(missing_lanes)}. "
-                    f"Nothing was transferred",
-                    patterns=missing_lanes,
-                    held=sorted({r.pattern for r in live}))
-            chosen = [r for lane in dict.fromkeys(wanted) for r in by_lane[lane]]
-            bearing = [r for r in chosen if r.authority_bearing]
-            if bearing:
-                raise _transfer_refusal(
-                    409, "authority_bearing_not_transferable",
-                    f"these locks are session {giver.id}'s creation-time authority-bearing "
-                    f"claims and cannot be transferred: "
-                    f"{', '.join(sorted({r.pattern for r in bearing}))}. Nothing was "
-                    f"transferred", patterns=sorted({r.pattern for r in bearing}))
-            retained_rows: list[ScopeLock] = []
-        else:
-            chosen = [r for r in live if not r.authority_bearing]
-            retained_rows = [r for r in live if r.authority_bearing]
+    now = datetime.now(timezone.utc)
+    rows = (await db.execute(
+        select(ScopeLock).where(ScopeLock.session_id == giver.id))).scalars().all()
+    live = [r for r in rows if _aware(r.expires_at) > now
+            or (r.mode == "exclusive" and live_exclusive_owner(giver))]
+    wanted = [lane_key(p, giver_root) for p in body.patterns]
+    if wanted:
+        by_lane: dict[str, list[ScopeLock]] = {}
+        for r in live:
+            by_lane.setdefault(lane_key(r.pattern, giver_root), []).append(r)
+        missing_lanes = [p for p, lane in zip(body.patterns, wanted) if lane not in by_lane]
+        if missing_lanes:
+            raise _transfer_refusal(
+                409, "pattern_not_held",
+                f"session {giver.id} holds no live lock on: {', '.join(missing_lanes)}. "
+                f"Nothing was transferred",
+                patterns=missing_lanes,
+                held=sorted({r.pattern for r in live}))
+        chosen = [r for lane in dict.fromkeys(wanted) for r in by_lane[lane]]
+        bearing = [r for r in chosen if r.authority_bearing]
+        if bearing:
+            raise _transfer_refusal(
+                409, "authority_bearing_not_transferable",
+                f"these locks are session {giver.id}'s creation-time authority-bearing "
+                f"claims and cannot be transferred: "
+                f"{', '.join(sorted({r.pattern for r in bearing}))}. Nothing was "
+                f"transferred", patterns=sorted({r.pattern for r in bearing}))
+        retained_rows: list[ScopeLock] = []
+    else:
+        chosen = [r for r in live if not r.authority_bearing]
+        retained_rows = [r for r in live if r.authority_bearing]
 
-        theirs = (await db.execute(
-            select(ScopeLock).where(ScopeLock.session_id == receiver.id))).scalars().all()
-        their_live: dict[str, list[ScopeLock]] = {}
-        for r in theirs:
-            if _aware(r.expires_at) > now or r.mode == "exclusive":
-                their_live.setdefault(lane_key(r.pattern, receiver_root), []).append(r)
+    theirs = (await db.execute(
+        select(ScopeLock).where(ScopeLock.session_id == receiver.id))).scalars().all()
+    their_lanes: dict[str, list[ScopeLock]] = {}
+    for r in theirs:
+        their_lanes.setdefault(lane_key(r.pattern, receiver_root), []).append(r)
+    chosen_lanes: dict[str, list[ScopeLock]] = {}
+    for r in chosen:
+        chosen_lanes.setdefault(lane_key(r.pattern, giver_root), []).append(r)
 
-        stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
-        note = f"transferred from session {giver.id} at {stamp}"
-        if body.reason.strip():
-            note += f": {body.reason.strip()[:300]}"
-        transferred, merged = [], []
-        for row in chosen:
-            lane = lane_key(row.pattern, giver_root)
-            twins = their_live.get(lane, [])
-            strong = next((t for t in twins if t.mode == "exclusive" or row.mode != "exclusive"),
-                          None)
-            if strong is not None:
-                # The receiver already covers the lane at least as strongly: one
-                # row per lane per session (#2765), so the giver's is dropped.
-                merged.append({"pattern": row.pattern, "mode": row.mode,
-                               "kept_lock_id": strong.id})
+    def strength(lock: ScopeLock) -> tuple[bool, datetime]:
+        exclusive = lock.mode == "exclusive"
+        # An active owner's exclusive claim lives past its expiry. Advisory
+        # claims cover the lane for longer when their expiry is later.
+        return exclusive, now if exclusive else _aware(lock.expires_at)
+
+    stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    note = f"transferred from session {giver.id} at {stamp}"
+    if body.reason.strip():
+        note += f": {body.reason.strip()[:300]}"
+    transferred, merged = [], []
+    for lane, offered in chosen_lanes.items():
+        twins = their_lanes.get(lane, [])
+        candidates = [t for t in twins if t.mode == "exclusive" or _aware(t.expires_at) > now]
+        candidates.extend(offered)
+        pattern = offered[0].pattern
+        # Canonical lane names discard distinctions the lexical readers keep,
+        # such as the slash on a directory query. Only merge identical claims.
+        if any(r.pattern != pattern for r in candidates):
+            raise _transfer_refusal(
+                409, "lane_coverage_mismatch",
+                f"session {giver.id} and session {receiver.id} have different patterns "
+                f"for the lane '{lane}'. Combining those patterns can reduce lock coverage. "
+                f"Nothing was transferred", pattern=pattern)
+        kept = max(candidates, key=strength)
+        replaced = [t for t in twins if t is not kept]
+        if any(t.authority_bearing for t in replaced):
+            raise _transfer_refusal(
+                409, "receiver_holds_authority_lane",
+                f"session {receiver.id} holds '{pattern}' as an authority-bearing "
+                f"claim, which a transfer may not replace. Nothing was transferred",
+                pattern=pattern)
+        for twin in replaced:
+            await db.delete(twin)
+        for row in offered:
+            if row is kept:
+                row.session_id = receiver.id
+                row.reason = f"{row.reason} [{note}]" if row.reason else f"[{note}]"
+                transferred.append({"lock_id": row.id, "pattern": row.pattern, "mode": row.mode})
+            else:
+                merged.append({"pattern": row.pattern, "mode": row.mode, "kept_lock_id": kept.id})
                 await db.delete(row)
-                continue
-            if any(t.authority_bearing for t in twins):
-                raise _transfer_refusal(
-                    409, "receiver_holds_authority_lane",
-                    f"session {receiver.id} holds '{row.pattern}' as an authority-bearing "
-                    f"advisory claim, which a transferred exclusive lock may not replace. "
-                    f"Nothing was transferred", pattern=row.pattern)
-            for twin in twins:  # weaker, not authority-bearing: replaced by the moved row
-                await db.delete(twin)
-            row.session_id = receiver.id
-            row.reason = f"{row.reason} [{note}]" if row.reason else f"[{note}]"
-            their_live[lane] = [row]
-            transferred.append({"lock_id": row.id, "pattern": row.pattern, "mode": row.mode})
 
-        # Declared scope follows the locks, so the board shows who holds what.
-        import json as _json
-
-        moved = [t["pattern"] for t in transferred] + [m["pattern"] for m in merged]
-        moved_lanes = {lane_key(p, giver_root) for p in moved}
-        try:
-            giver_scope = [p for p in (_json.loads(giver.scope) if giver.scope else [])
-                           if lane_key(p, giver_root) not in moved_lanes]
-            receiver_scope = list(_json.loads(receiver.scope) if receiver.scope else [])
-        except (TypeError, ValueError):
-            giver_scope, receiver_scope = None, None
-        if giver_scope is not None:
-            have = {lane_key(p, receiver_root) for p in receiver_scope}
-            for p in moved:
-                if lane_key(p, receiver_root) not in have:
-                    receiver_scope.append(p)
-                    have.add(lane_key(p, receiver_root))
-            giver.scope = _json.dumps(giver_scope)
-            receiver.scope = _json.dumps(receiver_scope)
-        await db.commit()
+    # Declared scope follows the locks, so the board shows who holds what.
+    moved = [t["pattern"] for t in transferred] + [m["pattern"] for m in merged]
+    moved_lanes = {lane_key(p, giver_root) for p in moved}
+    try:
+        giver_scope = [p for p in (json.loads(giver.scope) if giver.scope else [])
+                       if lane_key(p, giver_root) not in moved_lanes]
+        receiver_scope = list(json.loads(receiver.scope) if receiver.scope else [])
+    except (TypeError, ValueError):
+        giver_scope, receiver_scope = None, None
+    if moved and giver_scope is not None:
+        have = {lane_key(p, receiver_root) for p in receiver_scope}
+        for p in moved:
+            if lane_key(p, receiver_root) not in have:
+                receiver_scope.append(p)
+                have.add(lane_key(p, receiver_root))
+        giver.scope = json.dumps(giver_scope)
+        receiver.scope = json.dumps(receiver_scope)
 
     return LockTransferResult(
         from_session_id=giver.id, to_session_id=receiver.id, repo_root=receiver_root,

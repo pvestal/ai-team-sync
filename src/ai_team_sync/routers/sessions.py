@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -28,7 +28,10 @@ from ai_team_sync.models import AgentMessage, CommitRecord, Handoff, ScopeLock, 
 from ai_team_sync.message_lifecycle import append_delivery_event, release_unread_ticket_messages
 from ai_team_sync.git_utils import uncommitted_for_scope
 from ai_team_sync.notifications.dispatcher import dispatch
-from ai_team_sync.schemas import CommitCreate, CommitResponse, SessionCreate, SessionResponse, SessionUpdate
+from ai_team_sync.schemas import (
+    CommitCreate, CommitResponse, CompletionLockHandoff, LockTransfer,
+    SessionCreate, SessionResponse, SessionUpdate,
+)
 from ai_team_sync.workers import registry
 from ai_team_sync.delegation import effective_authority
 from ai_team_sync.models import Delegation
@@ -501,7 +504,7 @@ def stored_anchor(repo_root: object) -> object:
     # whitespace first inspected a different path than the one supplied, so a
     # nonexistent "<worktree> " mapped to the main checkout.
     mapped = shared_repo_root(repo_root)
-    return mapped or repo_root
+    return mapped if mapped and mapped != repo_root.rstrip("/") else repo_root
 
 
 def anchor_reader():
@@ -537,18 +540,26 @@ def anchor_reader():
         return memo[root]
 
     def query_forms(path, caller_root):
-        forms = [reader_query(path, caller_root)]
+        query = reader_query(path, caller_root)
+        forms = [query]
         if mapped(caller_root) != caller_root:
             forms.append(reader_query(path, mapped(caller_root)))
-        if isinstance(path, str) and path.startswith("/") and "\x00" not in path:
+        if not query.raw and query.raw_path.strip().startswith("/"):
+            # The lexical query has already normalized the path and kept the
+            # trailing slash for directory forms such as "/." and "/..".
+            absolute = query.absolute.rstrip("/") or "/"
+            directory = query.absolute.endswith("/")
             try:
-                absolute = os.path.abspath(path)
-                checkout, repository = resolve_repo_roots(absolute)
+                # The resolver starts at the given path's parent. For a
+                # directory query the directory itself might be the checkout.
+                probe = os.path.join(absolute, ".git") if directory else absolute
+                checkout, repository = resolve_repo_roots(probe)
             except (OSError, ValueError):
                 checkout, repository = None, None
             if checkout and repository and checkout != repository \
                     and (absolute == checkout or absolute.startswith(checkout + "/")):
-                forms.append(reader_query(repository + absolute[len(checkout):], caller_root))
+                translated = repository + absolute[len(checkout):]
+                forms.append(reader_query(translated + ("/" if directory else ""), caller_root))
         return forms
 
     def covered(queries, pattern, lock_root, owner=None):
@@ -1815,6 +1826,44 @@ def _require_session_capability(request: Request, session: Session) -> None:
         raise HTTPException(403, "Session capability is required for lifecycle mutation")
 
 
+async def _handoff_completed_child_locks(
+        db: AsyncSession, child: Session, request: Request) -> CompletionLockHandoff | None:
+    """Attempt the delegation's lock transfer within the owner completion transaction."""
+    from ai_team_sync.routers.locks import _move_locks
+
+    if not child.delegation_id:
+        return None
+    parent_id = None
+    try:
+        # A refusal or a failed write must leave no partial transfer behind.
+        # The acquisition guard held by update_session still protects completion.
+        async with db.begin_nested():
+            delegation = await db.get(Delegation, child.delegation_id)
+            if delegation is None:
+                return CompletionLockHandoff(reason="delegation_not_found")
+            parent_id = delegation.parent_session_id
+            if delegation.mode != "IMPLEMENT":
+                return CompletionLockHandoff(parent_session_id=parent_id,
+                                             reason="not_implement_delegation")
+            result = await _move_locks(db, LockTransfer(
+                from_session_id=child.id, to_session_id=parent_id,
+                reason="delegated IMPLEMENT completed; handed to its parent",
+            ), request)
+            await db.flush()
+    except HTTPException as exc:
+        await db.refresh(child)
+        reason = exc.detail.get("error", "transfer_refused") if isinstance(exc.detail, dict) \
+            else "transfer_refused"
+        return CompletionLockHandoff(parent_session_id=parent_id, reason=reason)
+    except Exception:
+        logger.exception("Delegated lock handoff failed during owner completion")
+        await db.refresh(child)
+        return CompletionLockHandoff(parent_session_id=parent_id, reason="handoff_failed")
+    count = len(result.transferred) + len(result.merged)
+    return CompletionLockHandoff(parent_session_id=parent_id, count=count,
+                                 reason="" if count else "no_transferable_locks")
+
+
 @router.patch("/{session_id}", response_model=SessionResponse)
 async def update_session(session_id: str, body: SessionUpdate, request: Request,
                          db: AsyncSession = Depends(get_db)):
@@ -1930,6 +1979,7 @@ async def update_session(session_id: str, body: SessionUpdate, request: Request,
     serialize = body.status is not None or reanchoring
     loaded_status = session.status
     already_completed = False
+    lock_handoff = None
     async with (acquisition_guard(db) if serialize else contextlib.nullcontext()):
         # Under the guard the release query below reads after every send or
         # claim that committed while this request waited (SQLite: BEGIN
@@ -1966,6 +2016,8 @@ async def update_session(session_id: str, body: SessionUpdate, request: Request,
                                 f"{loaded_status} when this request read it); nothing "
                                 f"was applied. Retry against the current state."),
                     "session_id": session.id, "status": session.status})
+        if validated_scope is not None:
+            session.scope = json.dumps(validated_scope)
         if body.status is not None and not already_completed:
             if body.status == "paused" and session.status != "paused":
                 # #3844: pausing is the holder acting -- including a reaped session
@@ -1973,6 +2025,7 @@ async def update_session(session_id: str, body: SessionUpdate, request: Request,
                 # paused-abandonment rule (Codex probe bc2b549a A4/A5).
                 session.paused_at = datetime.now(timezone.utc)
             if body.status == "completed":
+                lock_handoff = await _handoff_completed_child_locks(db, session, request)
                 # The OWNER is speaking, so the reaper's guess stops being the live
                 # account of this session — and its journal stops being replayable
                 # (#2760). Before this, `auto_completed` was only ever cleared inside
@@ -1997,13 +2050,10 @@ async def update_session(session_id: str, body: SessionUpdate, request: Request,
             if body.status == "completed":
                 session.completed_at = datetime.now(timezone.utc)
                 await release_unread_ticket_messages(db, session.id)
-                # Release all locks
-                for lock in session.locks:
-                    await db.delete(lock)
+                # The handoff has flushed; release only rows the child still owns.
+                await db.execute(delete(ScopeLock).where(ScopeLock.session_id == session.id))
         if body.summary is not None:
             session.summary = body.summary
-        if validated_scope is not None:
-            session.scope = json.dumps(validated_scope)
         if body.description is not None:
             session.description = body.description
         if body.repo_root is not None:
@@ -2051,6 +2101,10 @@ async def update_session(session_id: str, body: SessionUpdate, request: Request,
                 db, session, completion_events.OWNER_COMPLETED)
 
         await _write_or_ticket_owned(db, session.ticket_id, session.creator_uid, commit=True)
+    if lock_handoff is not None:
+        logger.info("Delegated lock handoff: child=%s parent=%s count=%d reason=%s",
+                    session.id, lock_handoff.parent_session_id, lock_handoff.count,
+                    lock_handoff.reason)
     if body.status == "completed" and session.ticket_id is not None:
         # After the commit: ticket mail a racing send addressed to this session
         # (or to an owner completing at the same moment) moves to the live
@@ -2074,7 +2128,9 @@ async def update_session(session_id: str, body: SessionUpdate, request: Request,
             "session_id": session.id,
         })
 
-    return _session_to_response(session)
+    response = _session_to_response(session)
+    response.lock_handoff = lock_handoff
+    return response
 
 
 @router.post("/{session_id}/complete", response_model=SessionResponse)

@@ -520,7 +520,11 @@ def maintenance_blockers(common_dir: str | os.PathLike) -> list[tuple[str, str, 
             owner = f"uid {uid}"
         checkout, state = "", CHECKOUT_UNKNOWN
         try:
-            pointer = Path(entry.path, "gitdir").read_text().strip()
+            # Git appends one LF to the pathname. Preserve every other byte,
+            # including whitespace in the pathname itself.
+            pointer = os.fsdecode(Path(entry.path, "gitdir").read_bytes().removesuffix(b"\n"))
+            if "\x00" in pointer:
+                pointer = ""
             if pointer and not os.path.isabs(pointer):
                 # git resolves a RELATIVE backlink from the registration
                 # directory itself (worktree.useRelativePaths), never from the
@@ -529,7 +533,7 @@ def maintenance_blockers(common_dir: str | os.PathLike) -> list[tuple[str, str, 
                 # `..` lexically names a different file when a component before
                 # it is a symlink, and a live checkout then read as gone
                 # (confirmation 318f3ba6).
-                pointer = os.path.join(entry.path, pointer)
+                pointer = os.path.join(os.getcwd(), entry.path, pointer)
             checkout = os.path.dirname(pointer) if pointer else ""
             state = checkout_state(pointer)
             if state == CHECKOUT_LIVE:

@@ -65,17 +65,23 @@ def toplevel(directory: str) -> str:
     return out.strip() if out else ""
 
 
+def _common_dir(directory: str) -> str:
+    """The Git metadata directory shared by all checkouts of this repository."""
+    out = _git(["rev-parse", "--git-common-dir"], directory)
+    path = (out or "").removesuffix("\n")
+    return os.path.realpath(os.path.join(directory, path)) if path else ""
+
+
 def main_checkout(root: str) -> str:
     """The main checkout `root` belongs to; '' when `root` is not a checkout's top."""
     if not root or not os.path.isabs(root) or not os.path.isdir(root):
         return ""
-    common = _git(["rev-parse", "--git-common-dir"], root)
+    common = _common_dir(root)
     top = toplevel(root)
-    if common is None or not top:
+    if not common or not top:
         return ""
     if os.path.realpath(top) != os.path.realpath(root):
         return ""  # a subdirectory: its patterns are not relative to the checkout
-    common = os.path.realpath(os.path.join(top, common.strip()))
     if os.path.basename(common) == ".git":
         return os.path.dirname(common)
     return common  # bare repository: the common dir is its only identity
@@ -363,8 +369,8 @@ class RepoContext:
         (a clone, a submodule) has that prefix too and is somebody else's
         (review e7c25f70). Decided by git for the deepest existing directory of
         the pattern's literal prefix."""
-        main = self.main(root)
-        if not main:
+        common = _common_dir(root)
+        if not common:
             return False
         literal, _ = literal_prefix(absolute.lstrip("/").split("/"))
         directory = ""
@@ -375,11 +381,7 @@ class RepoContext:
                 break
         if not directory:
             return False
-        top = self._toplevel(directory)
-        if not top:
-            return False
-        own = {os.path.realpath(c) for c in self.checkouts(main)}
-        return os.path.realpath(top) in own
+        return _common_dir(directory) == common
 
     def unbacked_reason(self, pattern: str, repo_root: str) -> tuple[int, str, str] | None:
         """(status, error, message) refusing a NEW lock `pattern` under

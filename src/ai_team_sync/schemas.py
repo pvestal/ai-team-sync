@@ -97,6 +97,12 @@ class SessionUpdate(BaseModel):
     handoff: HandoffCreate | None = None
 
 
+class CompletionLockHandoff(BaseModel):
+    parent_session_id: str | None = None
+    count: int = 0  # Child locks moved or merged into a parent's existing lock.
+    reason: str = ""  # Set when no lock was handed off.
+
+
 class SessionResponse(BaseModel):
     id: str
     developer: str
@@ -141,6 +147,7 @@ class SessionResponse(BaseModel):
     # so a client can tell "I was reaped" (recoverable — heartbeat resurrects it)
     # from "I finished" (terminal), instead of both reading as plain 'completed'.
     auto_completed: bool = False
+    lock_handoff: CompletionLockHandoff | None = None  # Delegated owner completion only.
     # The OS account that created the session (#2741), so a client can verify it
     # owns an identity it was handed (#3581). None = a legacy row created before
     # #2741, whose ownership cannot be verified.

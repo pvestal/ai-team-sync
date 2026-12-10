@@ -13,7 +13,7 @@ import subprocess
 import pytest
 from sqlalchemy import update
 
-from ai_team_sync.models import Session
+from ai_team_sync.models import ScopeLock, Session
 from ai_team_sync.repo_files import RepoContext
 from ai_team_sync.routers.sessions import stored_anchor
 from tests.test_caller_identity_2741 import (  # noqa: F401  (fixtures)
@@ -229,3 +229,254 @@ def test_a_relative_backlink_through_a_symlink_reaches_what_the_kernel_reaches(t
     assert [(b[0], b[3]) for b in blockers] == [("live-link", "live")]
     assert blockers[0][2] == str(checkout)
     assert "deletes exactly" not in note
+
+
+# --- 2d822979 item A: directory queries keep their directory form ----------------------------
+
+@pytest.mark.parametrize("suffix", ["/", "/.", "/child/..", "/. "])
+async def test_3800_a_absolute_worktree_directory_keeps_recursive_lock_coverage(
+        client, peer, tmp_path, suffix):
+    main, wt, other_wt = _worktree_pair(tmp_path)
+    await _sid(client, peer, OTHER_UID, "claude-code:holder", ["src/**"],
+               repo_root=wt, lock_mode="exclusive")
+    third = await _sid(client, peer, OTHER_UID, "claude-code:third", repo_root=main)
+    for root in (main, wt, other_wt, ""):
+        query = f"{wt}/src{suffix}"
+        assert await _check(client, root, query)
+        assert not await _precommit(client, root, query, third)
+    assert not await _check(client, main, f"{wt}/src")
+
+
+# --- 2d822979 item C: ordinary roots keep their trailing slashes -------------------------------
+
+async def test_3800_c_only_a_linked_worktree_root_is_rewritten(client, peer, tmp_path):
+    main, wt, _ = _worktree_pair(tmp_path)
+    for original in (main + "/", main + "//", wt + "/src/", str(tmp_path / "missing") + "/", "/"):
+        assert stored_anchor(original) == original
+    assert stored_anchor(wt + "/") == main
+    holder = await _sid(client, peer, OTHER_UID, "codex:delegate", repo_root=main + "/")
+    assert await _stored(client, holder) == main + "/"
+
+
+# --- 2d822979 item E: Git registrations alone do not establish membership ---------------------
+
+def test_3800_e_a_replacement_repository_at_a_registered_worktree_is_refused(tmp_path):
+    main = tmp_path / "main"
+    main.mkdir()
+    _git(main, "init", "-q", "-b", "main")
+    (main / "a.py").write_text("base\n")
+    _git(main, "add", "a.py")
+    _git(main, "commit", "-qm", "base")
+    linked = tmp_path / "linked"
+    _git(main, "worktree", "add", "-q", "--detach", str(linked))
+    assert RepoContext().unbacked_reason(str(linked / "a.py"), str(main)) is None
+
+    linked.rename(tmp_path / "moved")
+    linked.mkdir()
+    _git(linked, "init", "-q", "-b", "main")
+    (linked / "a.py").write_text("different repository\n")
+    assert f"worktree {linked}" in _git(main, "worktree", "list", "--porcelain")
+    refused = RepoContext().unbacked_reason(str(linked / "a.py"), str(main))
+    assert refused is not None and refused[1] == "pattern_outside_repo_root"
+
+
+# --- 2d822979 item 1: transfer compares the stored anchors ----------------------------------
+
+async def test_3800_item_1_transfer_refuses_whitespace_difference_between_stored_anchors(
+        client, peer, db_session, tmp_path):
+    main, wt, _ = _worktree_pair(tmp_path)
+    giver = await _sid(client, peer, OTHER_UID, "codex:delegate", ["src/a.py"],
+                       repo_root=main, lock_mode="exclusive")
+    await db_session.execute(update(Session).where(Session.id == giver).values(repo_root=wt))
+    await db_session.commit()
+    receiver = await _sid(client, peer, OTHER_UID, "claude-code:receiver", repo_root=wt + " ")
+    third = await _sid(client, peer, OTHER_UID, "claude-code:third", repo_root=main)
+    assert await _stored(client, giver) == wt and await _stored(client, receiver) == wt + " "
+    assert not await _precommit(client, main, "src/a.py", third)
+
+    refused = await client.post("/api/locks/transfer", json={
+        "from_session_id": giver, "to_session_id": receiver},
+        headers={"X-ATS-Approval-Token": client.session_tokens[giver]})
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"]["error"] == "different_repository"
+    assert not await _precommit(client, main, "src/a.py", third)
+
+
+async def test_3800_item_1_transfer_refuses_lane_merge_that_would_lose_directory_coverage(
+        client, peer, db_session, tmp_path):
+    main, _, _ = _worktree_pair(tmp_path)
+    giver = await _sid(client, peer, OTHER_UID, "codex:delegate", ["src/future/"], repo_root=main)
+    receiver = await _sid(client, peer, OTHER_UID, "claude-code:receiver", ["src/future"],
+                          repo_root=main)
+    await db_session.execute(update(ScopeLock).where(
+        ScopeLock.session_id.in_([giver, receiver])).values(mode="exclusive"))
+    await db_session.commit()
+    third = await _sid(client, peer, OTHER_UID, "claude-code:third", repo_root=main)
+    assert not await _precommit(client, main, "src/future/", third)
+
+    refused = await client.post("/api/locks/transfer", json={
+        "from_session_id": giver, "to_session_id": receiver},
+        headers={"X-ATS-Approval-Token": client.session_tokens[giver]})
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"]["error"] == "lane_coverage_mismatch"
+    assert not await _precommit(client, main, "src/future/", third)
+
+
+# --- 2d822979 item 4: preserve the backlink's path bytes ------------------------------------
+
+@pytest.mark.parametrize("backlink, expected", [
+    (b" leading/.git\n", "live"),
+    (b"checkout/.git \n", "live"),
+    (b"checkout/.git\n\n", "live"),
+    (b"checkout/.git\r\n", "live"),
+    (b"\n", "unknown"),
+    (b"checkout/.git\x00\n", "unknown"),
+])
+def test_3800_item_4_maintenance_preserves_link_path_whitespace(
+        tmp_path, monkeypatch, backlink, expected):
+    from ai_team_sync.hooks import commit_guard as cg
+
+    common = tmp_path / ".git"
+    admin = common / "worktrees" / "backlink"
+    admin.mkdir(parents=True)
+    if expected == "live":
+        path = admin / os.fsdecode(backlink.removesuffix(b"\n"))
+        path.parent.mkdir()
+        path.touch()
+    (admin / "gitdir").write_bytes(backlink)
+    real_access = os.access
+
+    def access(path, mode):
+        if os.fspath(path) == str(admin) and mode == os.W_OK | os.X_OK:
+            return False
+        return real_access(path, mode)
+
+    monkeypatch.setattr(cg.os, "access", access)
+    blockers = cg.maintenance_blockers(common)
+    assert [(b[0], b[3]) for b in blockers] == [("backlink", expected)]
+    assert "deletes exactly" not in cg.maintenance_note("abcdef1234", str(common),
+                                                       str(tmp_path), blockers)
+
+
+# --- H: a delegated child keeps its lanes protected when it completes ------------------------
+
+async def _implement_child(client, peer, parent, repo_root, scope):
+    response = await client.post("/api/delegations", json={
+        "parent_session_id": parent, "delegated_worker": "codex", "mode": "IMPLEMENT",
+        "repo_root": repo_root, "scope": scope, "objective": "implement", "acceptance": "tests"})
+    assert response.status_code == 201, response.text
+    return await _sid(client, peer, OTHER_UID, "codex:delegate", scope,
+                      repo_root=repo_root, delegation_id=response.json()["id"])
+
+
+@pytest.mark.parametrize("method, suffix", [("PATCH", ""), ("POST", "/complete")])
+async def test_3800_h_owner_completion_hands_live_locks_to_delegation_parent(
+        client, peer, tmp_path, db_session, caplog, method, suffix):
+    from datetime import datetime, timedelta, timezone
+
+    main, wt, _ = _worktree_pair(tmp_path)
+    parent = await _sid(client, peer, OTHER_UID, "claude-code:parent",
+                        ["src/shared.py", "src/parent.py"], repo_root=main)
+    child = await _implement_child(client, peer, parent, wt,
+                                   ["src/a.py", "src/shared.py", "src/parent.py", "src/expired.py"])
+    before = (await client.get("/api/locks")).json()
+    child_locks = {row["pattern"]: row["id"] for row in before
+                   if row["session_id"] == child}
+    parent_lock = next(row["id"] for row in before if row["session_id"] == parent
+                       and row["pattern"] == "src/parent.py")
+    # This lane already exists on both sessions. Model an exclusive child
+    # claim without requiring the acquisition API to admit an overlap.
+    await db_session.execute(update(ScopeLock).where(
+        ScopeLock.id.in_([child_locks["src/shared.py"], parent_lock])).values(mode="exclusive"))
+    await db_session.execute(update(ScopeLock).where(
+        ScopeLock.id == child_locks["src/expired.py"]).values(
+            expires_at=datetime.now(timezone.utc) - timedelta(minutes=1)))
+    await db_session.commit()
+    third = await _sid(client, peer, OTHER_UID, "claude-code:third", repo_root=main)
+    assert not await _precommit(client, main, "src/shared.py", third)
+
+    caplog.set_level("INFO", logger="ai_team_sync.routers.sessions")
+    route = f"/api/sessions/{child}{suffix}"
+    denied = await client.request(method, route, json={"status": "completed"},
+                                  headers={"X-ATS-Approval-Token": client.session_tokens[parent]})
+    assert denied.status_code == 403, denied.text
+    completed = await client.request(method, route, json={"status": "completed"},
+                                     headers={"X-ATS-Approval-Token": client.session_tokens[child]})
+    assert completed.status_code == 200, completed.text
+    assert not await _precommit(client, main, "src/shared.py", third)
+    body = completed.json()
+    assert body["status"] == "completed" and body["lock_count"] == 0
+    assert body["scope"] == ["src/expired.py"]
+    assert body["lock_handoff"]["parent_session_id"] == parent
+    assert body["lock_handoff"]["count"] == 3
+    parent_state = (await client.get(f"/api/sessions/{parent}")).json()
+    assert set(parent_state["scope"]) == {"src/a.py", "src/shared.py", "src/parent.py"}
+    rows = (await client.get("/api/locks")).json()
+    assert {(row["session_id"], row["pattern"], row["id"]) for row in rows} == {
+        (parent, "src/a.py", child_locks["src/a.py"]),
+        (parent, "src/shared.py", child_locks["src/shared.py"]),
+        (parent, "src/parent.py", parent_lock),
+    }
+    assert all(child in row["reason"] for row in rows if row["id"] != parent_lock)
+    assert any(child in message and parent in message for message in caplog.messages)
+
+
+@pytest.mark.parametrize(("parent_change", "reason"), [
+    ({"status": "paused"}, "receiver_not_active"),
+    ({"repo_root": "/different-checkout"}, "different_repository"),
+    ({"creator_uid": EXEC_UID}, "session_not_yours"),
+    ({"bound_uid": OTHER_UID}, "identity_bound_session"),
+])
+async def test_3800_h_owner_completion_releases_locks_if_transfer_is_refused(
+        client, peer, db_session, tmp_path, parent_change, reason):
+    main, wt, _ = _worktree_pair(tmp_path)
+    parent = await _sid(client, peer, OTHER_UID, "claude-code:parent", repo_root=main)
+    child = await _implement_child(client, peer, parent, wt, ["src/a.py"])
+    await db_session.execute(update(Session).where(Session.id == parent).values(**parent_change))
+    await db_session.commit()
+
+    completed = await client.patch(f"/api/sessions/{child}", json={"status": "completed"},
+                                   headers={"X-ATS-Approval-Token": client.session_tokens[child]})
+    assert completed.status_code == 200, completed.text
+    assert completed.json()["status"] == "completed"
+    assert completed.json()["lock_handoff"] == {"parent_session_id": parent, "count": 0,
+                                                "reason": reason}
+    assert not (await client.get("/api/locks")).json()
+
+
+async def test_3800_h_a_refusal_rolls_back_an_in_progress_handoff(
+        client, peer, db_session, tmp_path, monkeypatch):
+    from ai_team_sync.routers import locks
+
+    main, wt, _ = _worktree_pair(tmp_path)
+    parent = await _sid(client, peer, OTHER_UID, "claude-code:parent", repo_root=main)
+    child = await _implement_child(client, peer, parent, wt, ["src/a.py"])
+    move = locks._move_locks
+
+    async def fail_after_moving(db, body, request):
+        await move(db, body, request)
+        await db.flush()
+        raise RuntimeError("handoff failed")
+
+    monkeypatch.setattr(locks, "_move_locks", fail_after_moving)
+    completed = await client.patch(f"/api/sessions/{child}", json={"status": "completed"},
+                                   headers={"X-ATS-Approval-Token": client.session_tokens[child]})
+    assert completed.status_code == 200, completed.text
+    assert completed.json()["scope"] == ["src/a.py"]
+    assert completed.json()["lock_handoff"]["reason"] == "handoff_failed"
+    assert not (await client.get("/api/locks")).json()
+    assert (await client.get(f"/api/sessions/{parent}")).json()["scope"] == []
+
+
+def test_3800_h_supervisor_does_not_report_failed_transfer_for_a_completed_child(monkeypatch):
+    import httpx
+
+    from tests.test_delegation_orphans_3843 import _cli_harness
+
+    def already_completed(request):
+        assert request.url.path == "/api/locks/transfer"
+        return httpx.Response(409, json={"detail": {"error": "giver_not_live",
+                                                   "message": "already completed"}})
+
+    cli = _cli_harness(monkeypatch, already_completed)
+    assert cli._handoff_child_locks("http://localhost:8400", "child", "parent", "token") == (0, "")
