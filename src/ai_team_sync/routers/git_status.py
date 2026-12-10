@@ -153,14 +153,15 @@ async def pre_commit_check(
     # path does not depend on who asks (docs/lock-readers.md).
     from ai_team_sync.routers.sessions import anchor_reader
 
-    anchor = anchor_reader()  # a linked worktree reads as its main checkout (#3800)
-    locks = [(lock, owner, reader_lock(lock.pattern, anchor(lock_repo_root)))
+    # A linked worktree is also read as its main checkout (#3800).
+    lock_forms, query_forms = anchor_reader()
+    locks = [(lock, owner, lock_forms(lock.pattern, lock_repo_root, owner))
              for lock, owner, lock_repo_root in active_locks
              if not caller.owns(lock)]
     for file in staged_files:
-        query = reader_query(file, anchor(caller_repo_root))
-        for lock, owner, form in locks:
-            if reader_covers(query, form):
+        queries = query_forms(file, caller_repo_root)
+        for lock, owner, forms in locks:
+            if any(reader_covers(q, f) for q in queries for f in forms):
                 if await approved_override_for_lock(db, caller.session_id or "", lock):
                     continue
                 # The agent and session are the identity; the developer name is

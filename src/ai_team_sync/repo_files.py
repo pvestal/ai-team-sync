@@ -369,6 +369,16 @@ class RepoContext:
                     f"fixed: {self.config_error}")
         canon = canonical_pattern(pattern, root)
         if canon.startswith("/"):
+            # An absolute pattern inside a LINKED WORKTREE of this repository
+            # names a repo-relative file (#3800: sessions are stored under the
+            # main checkout, so the worktree an agent works in is no longer its
+            # root). place() relativizes it by the deepest checkout of this
+            # repository that contains it; the checks below judge that form.
+            placed = self.place(pattern, root)
+            if placed is not None and placed[0] == self.identity(root) \
+                    and not placed[1].startswith("/"):
+                pattern = canon = placed[1]
+        if canon.startswith("/"):
             return (422, "pattern_outside_repo_root",
                     f"'{pattern}' is outside this session's repo_root {root}. Lock "
                     f"patterns are relative to it, so this lock could never be honoured; "

@@ -500,12 +500,14 @@ async def check_locks(body: LockCheckRequest, request: Request,
 
     from ai_team_sync.routers.sessions import anchor_reader
 
-    anchor = anchor_reader()  # a linked worktree reads as its main checkout (#3800)
-    locks = [(lock, owner, reader_lock(lock.pattern, anchor(lock_repo_root)))
+    # A linked worktree is also read as its main checkout (#3800).
+    lock_forms, query_forms = anchor_reader()
+    locks = [(lock, owner, lock_forms(lock.pattern, lock_repo_root, owner))
              for lock, owner, lock_repo_root in active_locks]
     for path in body.paths:
-        query = reader_query(path, anchor(body.repo_root))
-        hits = [(lock, owner) for lock, owner, form in locks if reader_covers(query, form)]
+        queries = query_forms(path, body.repo_root)
+        hits = [(lock, owner) for lock, owner, forms in locks
+                if any(reader_covers(q, f) for q in queries for f in forms)]
         if not hits:
             results.append(LockCheckResult(
                 path=path, locked=False, caller_identity_unresolved=caller.unresolved))
@@ -617,7 +619,7 @@ async def lock_ownership(repo_root: str = "", paths: str = "", session_id: str =
     from ai_team_sync.routers.sessions import anchor_reader
 
     ctx = RepoContext()
-    anchor = anchor_reader()
+    lock_forms, query_forms = anchor_reader()
     active_locks = await _get_active_locks(db)
 
     def _report():
@@ -632,8 +634,9 @@ async def lock_ownership(repo_root: str = "", paths: str = "", session_id: str =
             holders = []
             for lock, owner, lock_root, lock_placed in placed_locks:
                 if placed is None or lock_placed is None:
-                    covered = reader_covers(reader_query(path, anchor(repo_root)),
-                                            reader_lock(lock.pattern, anchor(lock_root)))
+                    covered = any(reader_covers(q, f)
+                                  for q in query_forms(path, repo_root)
+                                  for f in lock_forms(lock.pattern, lock_root, owner))
                 else:
                     lock_ident, lock_rel = lock_placed
                     if ident and lock_ident and ident != lock_ident:

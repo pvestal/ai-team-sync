@@ -502,25 +502,48 @@ def stored_anchor(repo_root: object) -> object:
 
 
 def anchor_reader():
-    """stored_anchor, memoized for one request: the root every lock and every
-    caller is READ under (#3800).
+    """For one request: (lock_forms, query_forms), the placements a lock and a
+    caller are READ under (#3800).
 
-    The readers stay lexical. What changes is the string they are handed: a
-    lock still stored under a linked-worktree path (a session from before
-    stored_anchor, or one whose worktree was created after it was anchored)
-    and a caller that asks with a linked-worktree root are both read under the
-    project's main checkout, as anchors are stored. That only ADDS coverage:
-    whatever answered under the worktree path still answers (both sides map to
-    the same root), and a lock stored under a worktree path now also answers
-    the callers that ask about the main checkout, which is every guard."""
+    The lexical readers are unchanged; they are handed one more placement. A
+    lock is read under its holder's stored root, as before, AND under that
+    root's main checkout when the stored root is a linked worktree. A caller is
+    read under the root it gave AND under that root's main checkout. A path is
+    covered when any pairing covers it.
+
+    That only ADDS coverage. Whatever answered before still answers (the
+    as-given pairing is still tried). New: a lock stored under a worktree path
+    (a session older than stored_anchor) answers callers asking about the main
+    checkout, which is every guard; and a caller that asks with a worktree root
+    is answered by locks stored under the main checkout.
+
+    An identity-bound holder's lock is read under its stored root only: its
+    anchor is its isolated worktree on purpose (#2741), and what it blocks in
+    the main checkout is decided by the authority checks, not here."""
+    from ai_team_sync.scope_paths import reader_lock, reader_query
+
     memo: dict[object, object] = {}
 
-    def read(root):
+    def mapped(root):
         if root not in memo:
             memo[root] = stored_anchor(root)
         return memo[root]
 
-    return read
+    def lock_forms(pattern, lock_root, owner=None):
+        forms = [reader_lock(pattern, lock_root)]
+        bound = owner is not None and (getattr(owner, "bound_uid", None) is not None
+                                       or getattr(owner, "bound_worker", ""))
+        if not bound and mapped(lock_root) != lock_root:
+            forms.append(reader_lock(pattern, mapped(lock_root)))
+        return forms
+
+    def query_forms(path, caller_root):
+        forms = [reader_query(path, caller_root)]
+        if mapped(caller_root) != caller_root:
+            forms.append(reader_query(path, mapped(caller_root)))
+        return forms
+
+    return lock_forms, query_forms
 
 
 def refuse_unbacked_patterns(patterns: list[str], repo_root: str, ctx: RepoContext) -> None:
@@ -1268,9 +1291,6 @@ def _authority_gate(body: SessionCreate, active_for_worker: int, worker=None,
 @router.post("", response_model=SessionResponse, status_code=201)
 async def create_session(body: SessionCreate, request: Request, response: Response,
                          db: AsyncSession = Depends(get_db)):
-    # The anchor is settled before anything reads it (#3800): a linked worktree
-    # is stored as its main checkout, for every client and every worker class.
-    body.repo_root = stored_anchor(body.repo_root)
     # Authority BEFORE conflicts: whether this worker may claim at all precedes
     # whether the claim collides with someone else's.
     #
@@ -1311,6 +1331,12 @@ async def create_session(body: SessionCreate, request: Request, response: Respon
     # 'dir/**' subtrees. Ambiguity is refused here, not interpreted later.
     bound = bound_uid is not None
     scope = list(body.scope)
+    if not bound:
+        # #3800: a linked worktree is stored as its project's main checkout
+        # (stored_anchor). NOT for an identity-bound session: its anchor is part
+        # of what its claims mean (#2741) -- a grant to commit in its isolated
+        # worktree is measured against that worktree, not the main checkout.
+        body.repo_root = stored_anchor(body.repo_root)
     repo_root = body.repo_root
     if bound and scope:
         repo_root = canonical_root(body.repo_root)
@@ -1780,7 +1806,7 @@ async def update_session(session_id: str, body: SessionUpdate, request: Request,
     session = result.scalar_one_or_none()
     if not session:
         raise HTTPException(404, "Session not found")
-    if body.repo_root is not None:
+    if body.repo_root is not None and session.bound_uid is None and not session.bound_worker:
         body.repo_root = stored_anchor(body.repo_root)  # as at creation (#3800)
     _refuse_foreign_change(request, session, body)
     if body.status is not None or body.handoff is not None:
