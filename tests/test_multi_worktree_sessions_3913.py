@@ -253,6 +253,23 @@ def test_genuine_conflict_between_two_worktrees_of_one_repository_stays_protecte
     assert world.row("select count(*) from commit_records where session_id=?", other) == [(0,)]
 
 
+def test_a_second_session_on_a_file_this_client_already_claims_is_refused_with_what_to_do(world):
+    """An anchored session start in a governed repository is refused over a
+    live claim on the same file, as the MCP start_session always was. When the
+    holder is the caller's own session the refusal says how to proceed; when it
+    is another client's, it does not offer that client's session."""
+    first = world.start(world.worktrees["echo-wt1"], "src/a.py")
+    again = world.start(world.worktrees["echo-wt2"], "src/a.py", check=False)
+    assert not isinstance(again, str) and again.returncode != 0
+    assert "scope_conflict" in again.stderr and first in again.stderr
+    assert "The holder is one of your own sessions" in again.stderr
+    assert f"ats lock add PATTERN --session-id {first}" in again.stderr
+    assert f"ats lock transfer 'src/a.py' --from {first}" in again.stderr
+    other = world.start(world.worktrees["echo-wt2"], "src/a.py", cid=CID_OTHER, check=False)
+    assert not isinstance(other, str) and other.returncode != 0
+    assert "scope_conflict" in other.stderr and "one of your own sessions" not in other.stderr
+
+
 def test_lock_add_from_another_repository_goes_to_the_session_anchored_here(world):
     """`ats lock add` used to attach to the pointer's session whatever
     repository the command ran in, claiming the path in the wrong repository.

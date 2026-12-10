@@ -199,12 +199,42 @@ def _detect_agent() -> str:
     return sp.detect_agent()
 
 
+def _own_session_hint(resp: httpx.Response) -> str:
+    """For a scope_conflict whose holder is one of THIS client's own sessions
+    (#3913): what to do instead. The server's "coordinate with that session or
+    request_override" is advice about somebody else's claim. '' otherwise."""
+    try:
+        detail = resp.json().get("detail")
+        if not isinstance(detail, dict) or detail.get("error") != "scope_conflict":
+            return ""
+        from ai_team_sync import session_pointer as sp
+
+        held = sp.open_capability_sessions()
+        mine = [c for c in detail.get("conflicts") or [] if c.get("session_id") in held]
+    except Exception:  # noqa: BLE001 — a hint must never mask the refusal
+        return ""
+    if not mine:
+        return ""
+    lines = ["The holder is one of your own sessions. You do not need a second session "
+             "for the same files:"]
+    for c in mine[:5]:
+        sid, pat = c["session_id"], c.get("existing_pattern") or "PATTERN"
+        lines.append(f"  session {sid} holds '{pat}'")
+        lines.append(f"    work under it:      ats lock add PATTERN --session-id {sid}")
+        lines.append(f"    or hand it over:    ats lock transfer '{pat}' --from {sid} "
+                     f"--to <session>   (no unclaimed interval)")
+    return "\n".join(lines)
+
+
 def _api(method: str, path: str, **kwargs) -> httpx.Response:
     url = f"{_server_url()}/api{path}"
     with httpx.Client(timeout=10) as client:
         resp = getattr(client, method)(url, **kwargs)
         if resp.status_code >= 400:
             click.echo(f"Error {resp.status_code}: {resp.text}", err=True)
+            hint = _own_session_hint(resp)
+            if hint:
+                click.echo(hint, err=True)
             raise SystemExit(1)
         return resp
 
