@@ -224,12 +224,19 @@ async def test_h3_native_revision_and_continuation_identifiers(upstream, reviewe
     draft = "clip_162d88544baa45e0b737f902"
     previous = "audit_3791_forest_continuation"
     upstream.body = page(record(draft, kind="h3", native_revision="1",
-                                fields=[field([DIGEST], "revision_content_sha256s", "metadata")],
+                                fields=[field([DIGEST], "revision_content_sha256s", "metadata"),
+                                        field(previous, "predecessor_draft", "metadata"),
+                                        field([draft], "successors_waiting_for_this_draft", "metadata"),
+                                        field("author@example.test", "author", "metadata")],
                                 links=[{"kind": "h3", "id": previous, "relation": "continues"}]))
     async with serve() as http:
         result = data(await tool(http, GET, {"project_id": 42, "kind": "h3",
                                            "ids": [draft], "revision": "1"}))["records"][0]
     assert result["native_revision"] == "1" and result["links"][0]["id"] == previous
+    items = {item["name"]: item for item in result["fields"]}
+    assert items["predecessor_draft"]["value"] == previous
+    assert items["successors_waiting_for_this_draft"]["value"] == [draft]
+    assert items["author"]["state"] == "withheld" and "value" not in items["author"]
 
 
 async def test_missing_related_anchor_does_not_masquerade_as_a_result(upstream, reviewer):

@@ -128,6 +128,11 @@ _FRAGMENT = re.compile(r"[A-Za-z0-9+/_=-]{2,128}")
 _DIGEST_NAME = re.compile(r"(?:sha256s?|md5|visual_sha)$")
 _DIGEST_VALUE = re.compile(r"(?:[a-f0-9]{32}|[a-f0-9]{64})")
 _UUID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
+_H3_KEY_FIELDS = frozenset({"predecessor_draft", "sequence_previous_draft",
+                            "successors_bound_to_this_revision", "successors_waiting_for_this_draft"})
+_ID_NAME = re.compile(r"(?:_ids?|_run)$")
+_ACTOR_NAME = re.compile(r"(?:^author(?:ed_by)?$|^operator$|^actor$|_by$|_writer$|^decision_of$)")
+_EMAIL = re.compile(r"[A-Za-z0-9.!#$%&'+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _MEDIA_URL = re.compile(
     r"(?:\bdata:\s*(?:[a-z][a-z0-9.+-]*/[a-z0-9.+-]+|[,;])|\bfile:"
     r"|https?://[^\s<>\"']+\.(?:png|jpg|jpeg|webp|gif|mp4|webm|wav|mp3)(?:\b|$))",
@@ -183,19 +188,36 @@ def _digest_value(name: str, value: object) -> bool:
             and _DIGEST_VALUE.fullmatch(value) is not None and _HEX_SIGNATURE.match(value) is None)
 
 
-def _unsafe_value(name: str, value: object) -> bool:
+def _typed_scalar(record_kind: Kind, item: dict, value: str) -> bool:
+    name = item["name"]
+    return (_digest_value(name, value)
+            or item["role"] == "metadata" and (
+                _ID_NAME.search(name) is not None and _UUID.fullmatch(value) is not None
+                or record_kind == "h3" and name in _H3_KEY_FIELDS
+                and re.fullmatch(ID_PATTERN, value) is not None and _safe_identifier(value, "h3")
+            ))
+
+
+def _unsafe_scalar(record_kind: Kind, item: dict, value: str) -> bool:
+    return (not _typed_scalar(record_kind, item, value)
+            and (_unsafe_text(value) or _ACTOR_NAME.search(item["name"]) is not None
+                 and _EMAIL.search(tower._decode_escapes(value)) is not None))
+
+
+def _unsafe_value(record_kind: Kind, item: dict) -> bool:
+    value = item.get("value")
     if isinstance(value, str):
-        return not _digest_value(name, value) and _unsafe_text(value)
+        return _unsafe_scalar(record_kind, item, value)
     if not isinstance(value, list):
         return False
-    strings = [item for item in value if isinstance(item, str) and not _digest_value(name, item)]
-    if any(_unsafe_text(item) for item in strings):
+    strings = [v for v in value if isinstance(v, str) and not _typed_scalar(record_kind, item, v)]
+    if any(_unsafe_scalar(record_kind, item, v) for v in strings):
         return True
     # Check adjacent short fragments as one value before sending any of them.
     run = []
-    for item in [*strings, ""]:
-        if _FRAGMENT.fullmatch(item):
-            run.append(item)
+    for piece in [*strings, ""]:
+        if _FRAGMENT.fullmatch(piece):
+            run.append(piece)
         else:
             if len(run) > 1 and _encoded_media("".join(run)):
                 return True
@@ -298,7 +320,7 @@ def _safe_record(record: Record) -> dict:
         result["withheld_metadata"] = withheld
     items = result.get("fields", [])
     fragments = [item["value"] for item in items if isinstance(item.get("value"), str)
-                 and not _digest_value(item["name"], item["value"])
+                 and not _typed_scalar(record.kind, item, item["value"])
                  and _FRAGMENT.fullmatch(item["value"])]
     fragmented = False
     if len(fragments) > 1:
@@ -311,7 +333,7 @@ def _safe_record(record: Record) -> dict:
         if isinstance(item.get("source"), str) and _unsafe_text(item["source"]):
             item.pop("source")
             item["source_state"] = "withheld"
-        if _unsafe_value(item["name"], item.get("value")) or (
+        if _unsafe_value(record.kind, item) or (
                 fragmented and isinstance(item.get("value"), str) and item["value"] in fragments):
             item.pop("value", None)
             item.pop("text_sha256", None)
