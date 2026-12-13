@@ -126,12 +126,14 @@ _HEX = re.compile(r"[a-fA-F0-9]{12,}")
 _HEX_SIGNATURE = re.compile(r"89504e470d0a1a0a|ffd8ff|474946383[79]61|66747970|52494646|4f676753", re.I)
 _FRAGMENT = re.compile(r"[A-Za-z0-9+/_=-]{2,128}")
 _DIGEST_NAME = re.compile(r"(?:sha256s?|md5|visual_sha)$")
+_EVIDENCE_DIGEST_NAMES = frozenset({"keyframe_sha", "script_hash", "content_hash",
+                                    "plan_graph_fingerprint", "resolved_fingerprint",
+                                    "keyframe_fp", "stage_fp"})
 _DIGEST_VALUE = re.compile(r"(?:[a-f0-9]{32}|[a-f0-9]{64})")
 _UUID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
 _H3_KEY_FIELDS = frozenset({"predecessor_draft", "sequence_previous_draft",
                             "successors_bound_to_this_revision", "successors_waiting_for_this_draft"})
-_ID_NAME = re.compile(r"(?:_ids?|_run)$")
-_ACTOR_NAME = re.compile(r"(?:^author(?:ed_by)?$|^operator$|^actor$|_by$|_writer$|^decision_of$)")
+_ID_NAME = re.compile(r"(?:_ids?|_run|execution_ref|evidence_refs)$")
 _EMAIL = re.compile(r"[A-Za-z0-9.!#$%&'+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _MEDIA_URL = re.compile(
     r"(?:\bdata:\s*(?:[a-z][a-z0-9.+-]*/[a-z0-9.+-]+|[,;])|\bfile:"
@@ -177,14 +179,14 @@ def _unsafe_text(value: str) -> bool:
     decoded = tower._decode_escapes(value)
     # Changes from the existing scrubber are withheld explicitly. The reader
     # never labels transformed text as the original stored wording.
-    return (bool(_CONTROL.search(decoded) or _MEDIA_URL.search(decoded))
+    return (bool(_CONTROL.search(decoded) or _MEDIA_URL.search(decoded) or _EMAIL.search(decoded))
             or tower.scrub(value) != value
             or tower._string_is_media(value)
             or _encoded_media(decoded))
 
 
 def _digest_value(name: str, value: object) -> bool:
-    return (isinstance(value, str) and _DIGEST_NAME.search(name) is not None
+    return (isinstance(value, str) and (name in _EVIDENCE_DIGEST_NAMES or _DIGEST_NAME.search(name) is not None)
             and _DIGEST_VALUE.fullmatch(value) is not None and _HEX_SIGNATURE.match(value) is None)
 
 
@@ -199,9 +201,26 @@ def _typed_scalar(record_kind: Kind, item: dict, value: str) -> bool:
 
 
 def _unsafe_scalar(record_kind: Kind, item: dict, value: str) -> bool:
-    return (not _typed_scalar(record_kind, item, value)
-            and (_unsafe_text(value) or _ACTOR_NAME.search(item["name"]) is not None
-                 and _EMAIL.search(tower._decode_escapes(value)) is not None))
+    return not _typed_scalar(record_kind, item, value) and _unsafe_text(value)
+
+
+def _joined_media(parts: list[str]) -> bool:
+    joined = "".join(parts)
+    return bool(_HEX_SIGNATURE.search(joined)) or any(
+        decoded and any(signature in decoded for signature in _MEDIA_SIGNATURES)
+        for decoded in (tower._b64_decode(joined[shift:]) for shift in range(4))
+    )
+
+
+def _split_media(parts: list[str]) -> bool:
+    if len(parts) < 2:
+        return False
+    if _joined_media(parts):
+        return True
+    # A benign value can appear between two pieces. Test bounded windows on both
+    # sides of a skipped field, so the work does not grow quadratically.
+    return any(_joined_media(parts[max(0, i - 6):i] + parts[i + 1:i + 7])
+               for i in range(1, len(parts) - 1))
 
 
 def _unsafe_value(record_kind: Kind, item: dict) -> bool:
@@ -212,6 +231,8 @@ def _unsafe_value(record_kind: Kind, item: dict) -> bool:
         return False
     strings = [v for v in value if isinstance(v, str) and not _typed_scalar(record_kind, item, v)]
     if any(_unsafe_scalar(record_kind, item, v) for v in strings):
+        return True
+    if _split_media([value for value in strings if _FRAGMENT.fullmatch(value)]):
         return True
     # Check adjacent short fragments as one value before sending any of them.
     run = []
@@ -322,14 +343,10 @@ def _safe_record(record: Record) -> dict:
     fragments = [item["value"] for item in items if isinstance(item.get("value"), str)
                  and not _typed_scalar(record.kind, item, item["value"])
                  and _FRAGMENT.fullmatch(item["value"])]
-    fragmented = False
-    if len(fragments) > 1:
-        joined = "".join(fragments)
-        fragmented = bool(_HEX_SIGNATURE.search(joined)) or any(
-            decoded and any(signature in decoded for signature in _MEDIA_SIGNATURES)
-            for decoded in (tower._b64_decode(joined[shift:]) for shift in range(4))
-        )
+    fragmented = _split_media(fragments)
     for item in items:
+        if item["state"] == "withheld":
+            item.pop("text_sha256", None)
         if isinstance(item.get("source"), str) and _unsafe_text(item["source"]):
             item.pop("source")
             item["source_state"] = "withheld"
@@ -346,9 +363,15 @@ def _page_text(item: dict, args: dict) -> None:
     offset = int(args.get("text_offset", 0))
     expected = args.get("text_sha256")
     value = item.get("value")
-    if item["state"] != "available" or not isinstance(value, str):
+    if item["state"] != "available":
         if expected is not None:
             raise tower.BadArgument("TEXT_REVISION_CHANGED: The requested text is unavailable.")
+        return
+    if not isinstance(value, str):
+        if expected is not None and item.get("text_sha256") != expected:
+            raise tower.BadArgument("TEXT_REVISION_CHANGED: Retrieve the field again.")
+        if offset:
+            raise tower.BadArgument("INVALID_OFFSET: This field has a structured value.")
         return
     digest = _sha(value)
     if expected is not None and digest != expected:

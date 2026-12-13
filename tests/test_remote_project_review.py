@@ -199,12 +199,41 @@ async def test_export_guard_withholds_whole_unsafe_field(upstream, reviewer, val
     assert camera["value"] == "Keep the approved angle."
 
 
-async def test_split_across_fields_cannot_be_reassembled(upstream, reviewer):
+@pytest.mark.parametrize("interleaving", ["2026-12-01T10:00", "dusk"])
+async def test_split_across_fields_cannot_be_reassembled(upstream, reviewer, interleaving):
     parts = [ENCODED_PNG[i:i+6] for i in range(0, len(ENCODED_PNG), 6)]
-    upstream.body = page(record(fields=[field(part, f"piece_{i}") for i, part in enumerate(parts)]))
+    pieces = [field(part, f"piece_{i}") for i, part in enumerate(parts)]
+    pieces.insert(1, field(interleaving, "time_of_day"))
+    upstream.body = page(record(fields=pieces))
     async with serve() as http:
         records = data(await tool(http, GET, ARGS))["records"]
-    assert all("value" not in item and item["state"] == "withheld" for item in records[0]["fields"])
+    assert all("value" not in item and item["state"] == "withheld"
+               for item in records[0]["fields"] if item["name"].startswith("piece_"))
+
+
+async def test_script_review_emails_are_withheld_in_search_and_field_reads(upstream, reviewer):
+    reviewer_address = "Review by synthetic.reviewer@example.test"
+    row = record("script:7002", kind="review", label=reviewer_address,
+                 fields=[field(reviewer_address, "reviewer", "metadata")])
+    upstream.body = page(row)
+    async with serve() as http:
+        for name, args in (
+            (SEARCH, {"project_id": 42, "kind": "review"}),
+            (GET, {"project_id": 42, "kind": "review", "ids": ["script:7002"], "field": "reviewer"}),
+        ):
+            result = data(await tool(http, name, args))["records"][0]
+            assert "label" not in result and "label" in result["withheld_metadata"]
+            assert result["fields"][0]["state"] == "withheld"
+            assert "value" not in result["fields"][0]
+
+
+async def test_structured_fields_accept_their_retained_digest(upstream, reviewer):
+    values = ["The first line.", "The next line."]
+    checksum = sha(json.dumps(values, separators=(",", ":")))
+    upstream.body = page(record(fields=[{**field(values, "dialogue"), "text_sha256": checksum}]))
+    async with serve() as http:
+        result = data(await tool(http, GET, {**ARGS, "field": "dialogue", "text_sha256": checksum}))
+    assert result["records"][0]["fields"][0]["value"] == values
 
 
 async def test_typed_evidence_digests_remain_available(upstream, reviewer):
