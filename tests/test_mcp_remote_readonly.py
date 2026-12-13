@@ -356,6 +356,8 @@ PINNED_UPSTREAM = {
     ("GET", "echo", "/health"),
     ("GET", "echo", "/api/story-bible/projects"),
     ("GET", "echo", r"/api/story-bible/[1-9][0-9]{0,9}"),
+    ("GET", "echo", r"/api/story-bible/[1-9][0-9]{0,9}/review/search"),
+    ("GET", "echo", r"/api/story-bible/[1-9][0-9]{0,9}/review/record"),
 }
 
 
@@ -406,6 +408,8 @@ def test_only_ats_and_echo_are_upstreams_never_anime_studio():
         ("GET", "/health"),
         ("GET", "/api/story-bible/projects"),
         ("GET", r"/api/story-bible/[1-9][0-9]{0,9}"),
+        ("GET", r"/api/story-bible/[1-9][0-9]{0,9}/review/search"),
+        ("GET", r"/api/story-bible/[1-9][0-9]{0,9}/review/record"),
     }
     assert "8401" not in rr.ECHO_URL and "8401" not in rr.ATS_URL
 

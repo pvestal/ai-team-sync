@@ -39,6 +39,12 @@ class Up(httpx.AsyncBaseTransport):
             assert request.url.params["unit"] == "anime-studio.service"
             return httpx.Response(200, json=[{"outcome": "completed", "reason": "PRIVATE",
                                               "after": {"loaded_commit": "1234abc", "raw": "PRIVATE"}}])
+        if request.url.path in ("/api/story-bible/42/review/search", "/api/story-bible/42/review/record"):
+            assert request.method == "GET" and request.url.port == 8309
+            assert "authorization" not in request.headers
+            row = {"kind": "beat", "id": "3397", "state": "available", "revision_sha256": "a" * 64}
+            return httpx.Response(200, json={"version": 1, "project_id": 42,
+                                             "records": [row], "next_cursor": None})
         if request.url.path == f"/api/sessions/{SENDER}":
             return httpx.Response(200, json={"agent": "chatgpt-connector",
                                              "developer": "oauth:tower-chatgpt", "status": "active"})
@@ -229,7 +235,12 @@ async def test_full_flow_then_mcp_call_as_the_oauth_client(env, basic):
         assert t["token_type"] == "Bearer" and t["scope"] == oa.SCOPE and t["refresh_token"]
         lst = await mcp(c, t["access_token"])
         names = {tool["name"] for tool in lst.json()["result"]["tools"]}
-        assert lst.status_code == 200 and len(names) == 32
+        assert lst.status_code == 200 and len(names) == 34
+        assert {"search_project_records", "get_project_record"} <= names
+        project = await mcp(c, t["access_token"], "tools/call", {
+            "name": "search_project_records", "arguments": {"project_id": 42, "kind": "beat"},
+        })
+        assert not project.json()["result"]["isError"] and "3397" in project.text
         comparison_args = {"name": "production_capability_comparison", "arguments": {}}
         excerpt = await mcp(c, t["access_token"], "tools/call", comparison_args)
         assert not excerpt.json()["result"]["isError"]
@@ -497,7 +508,12 @@ async def test_claude_client_full_flow(env):
         assert r.status_code == 200
         lst = await mcp(c, r.json()["access_token"])
         names = {tool["name"] for tool in lst.json()["result"]["tools"]}
-        assert len(names) == 32
+        assert len(names) == 34
+        assert {"search_project_records", "get_project_record"} <= names
+        project = await mcp(c, r.json()["access_token"], "tools/call", {
+            "name": "get_project_record", "arguments": {"project_id": 42, "kind": "beat", "ids": ["3397"]},
+        })
+        assert not project.json()["result"]["isError"] and "3397" in project.text
         assert {"list_evidence_packages", "read_evidence_file"} <= names
         released = await mcp(c, r.json()["access_token"], "tools/call", {
             "name": "release_evidence", "arguments": {"unit": "anime-studio.service", "limit": 2},

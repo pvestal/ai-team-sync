@@ -57,13 +57,14 @@ from ai_team_sync.mcp import remote_coordination
 from ai_team_sync.mcp import remote_diagnostics
 from ai_team_sync.mcp import remote_evidence_packages
 from ai_team_sync.mcp import remote_media_probe
+from ai_team_sync.mcp import remote_project_review
 from ai_team_sync.mcp import remote_tower as tower
 from ai_team_sync import external_reviewer
 from ai_team_sync.mcp.remote_controls import AuditLog, RateLimiter, describe_args, load_clients
 
 ATS_URL = os.environ.get("ATS_SERVER_URL", "http://127.0.0.1:8400").rstrip("/")
-# Echo is read for exactly two SELECT-only routes (#3787): the task envelope and
-# /health. Anime Studio is never an upstream: in single_user auth mode every
+# Echo is read through the SELECT-only routes below. Anime Studio is never an
+# upstream: in single_user auth mode every
 # request to it is the operator, and several of its GETs write.
 ECHO_URL = os.environ.get("ATS_REMOTE_ECHO_URL", "http://127.0.0.1:8309").rstrip("/")
 
@@ -103,10 +104,8 @@ READONLY_TOOL_NAMES = ATS_TOOL_NAMES | tower.TOWER_TOOL_NAMES
 
 # Every (method, base, path regex) this server may send upstream. GETs are reads
 # by HTTP contract on ATS; the one POST is the read-only brief builder (a brief
-# never binds a ticket or claims anything, routers/briefs.py). Echo is reached
-# directly for exactly two SELECT-only GETs (the task envelope and /health,
-# #3787); the brief's own Echo lookups are ATS-side reads. Anime Studio is never
-# an upstream.
+# never binds a ticket or claims anything, routers/briefs.py). The brief's own
+# Echo lookups are ATS-side reads. Anime Studio is never an upstream.
 _SID = r"[A-Za-z0-9-]{1,64}"
 UPSTREAM_ALLOWLIST: tuple[tuple[str, str, re.Pattern[str]], ...] = (
     ("POST", "ats", re.compile(r"/api/brief")),
@@ -126,6 +125,8 @@ UPSTREAM_ALLOWLIST: tuple[tuple[str, str, re.Pattern[str]], ...] = (
     # builder Echo's own story_bible tool uses, so both return the same revision.
     ("GET", "echo", re.compile(r"/api/story-bible/projects")),
     ("GET", "echo", re.compile(r"/api/story-bible/[1-9][0-9]{0,9}")),
+    ("GET", "echo", re.compile(r"/api/story-bible/[1-9][0-9]{0,9}/review/search")),
+    ("GET", "echo", re.compile(r"/api/story-bible/[1-9][0-9]{0,9}/review/record")),
 )
 _EXTERNAL_MESSAGE_PATH: ContextVar[str | None] = ContextVar("external_message_path", default=None)
 
@@ -342,7 +343,7 @@ TOOL_SCHEMAS[remote_comfy.TOOL.name] = remote_comfy.TOOL.inputSchema
 for _tool in (remote_coordination.TOOL, remote_coordination.INBOX_TOOL, remote_coordination.ACK_TOOL,
               remote_diagnostics.TOOL,
               remote_diagnostics.RELEASE_TOOL, remote_diagnostics.COMPARISON_TOOL, remote_media_probe.TOOL,
-              *remote_evidence_packages.TOOLS):
+              *remote_evidence_packages.TOOLS, *remote_project_review.TOOLS):
     TOOL_ARG_KEYS[_tool.name] = frozenset(_tool.inputSchema["properties"])
     TOOL_SCHEMAS[_tool.name] = _tool.inputSchema
 
@@ -641,7 +642,8 @@ def build_server() -> Server:
         extra = ([remote_coordination.TOOL, remote_coordination.INBOX_TOOL, remote_coordination.ACK_TOOL,
                   remote_comfy.TOOL,
                   remote_diagnostics.TOOL, remote_diagnostics.RELEASE_TOOL,
-                  remote_diagnostics.COMPARISON_TOOL, remote_media_probe.TOOL, *remote_evidence_packages.TOOLS]
+                  remote_diagnostics.COMPARISON_TOOL, remote_media_probe.TOOL,
+                  *remote_evidence_packages.TOOLS, *remote_project_review.TOOLS]
                  if _caller(server) in external_reviewer.REVIEWERS else [])
         return [*READONLY_TOOLS, *extra]
 
@@ -663,8 +665,9 @@ def build_server() -> Server:
         comparison = reviewer and name == remote_diagnostics.COMPARISON_TOOL.name
         media_probe = reviewer and name == remote_media_probe.TOOL.name
         evidence_package = reviewer and name in remote_evidence_packages.HANDLERS
+        project_review = reviewer and name in remote_project_review.ROUTES
         listed = (name in READONLY_TOOL_NAMES or comfy or note or inbox or ack or logs or release
-                  or comparison or media_probe or evidence_package)
+                  or comparison or media_probe or evidence_package or project_review)
         a = arguments if isinstance(arguments, dict) else {}
         started = time.monotonic()
         entry: dict[str, Any] = {"client": client}
@@ -728,6 +731,8 @@ def build_server() -> Server:
                         result = remote_media_probe.probe()
                     elif evidence_package:
                         result = await remote_evidence_packages.call(name, a)
+                    elif project_review:
+                        result = await remote_project_review.call(c, name, a, ECHO_URL, MAX_OUTPUT_CHARS)
                     else:
                         result = await _dispatch(c, name, a)
                 except UpstreamRefused as exc:
