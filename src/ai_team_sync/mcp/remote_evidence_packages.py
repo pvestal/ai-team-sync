@@ -50,6 +50,9 @@ _CONNECTION_SCHEME = re.compile(
     r"(?:\+[a-z0-9_.-]+)?://", re.IGNORECASE)
 _ESCAPED_SLASH = re.compile(r"\\+/")
 _PASSWORD_FIELD = re.compile(r"(?<![A-Za-z0-9])pwd[\"']?\s*[:=]", re.IGNORECASE)
+_BROWSER_SCHEME = re.compile(r"(?:https?|ftp|wss?|file):", re.IGNORECASE)
+_URL_ESCAPED_SPACE = re.compile(r"\\+[trn]")
+_URL_PUNCTUATION = str.maketrans({"\\": "/", "⁄": "/", "∕": "/", "\t": "", "\r": "", "\n": ""})
 _CONNECTION_WITHHELD = "<possible credential-bearing URL withheld>"
 
 LIST_TOOL = tower._tool(
@@ -336,11 +339,12 @@ def _served_text(text: str) -> str:
     raw = _ESCAPED_SLASH.sub("/", text)
     for value in (raw, tower._decode_escapes(raw)):
         form = _ESCAPED_SLASH.sub("/", unicodedata.normalize("NFKC", value))
-        start = form.find("//")
-        # A possible authority delimiter and later @ may have quoting or whitespace between them.
-        # Withhold the entire bounded document before paging. This also covers protocol-relative URLs.
-        if (_CONNECTION_SCHEME.search(form) or _PASSWORD_FIELD.search(form)
-                or (start != -1 and form.find("@", start + 2) != -1)):
+        authority = _URL_ESCAPED_SPACE.sub("", form).translate(_URL_PUNCTUATION)
+        # Browsers repair a missing or reversed slash after a special scheme. Any later @
+        # may belong to that authority. Inspect the whole bounded document before paging.
+        before_at = authority.rpartition("@")[0]
+        if (_CONNECTION_SCHEME.search(form) or _PASSWORD_FIELD.search(form) or "//" in before_at
+                or _BROWSER_SCHEME.search(before_at)):
             return _CONNECTION_WITHHELD
     clean = tower.scrub(text)
     if tower._string_is_media(text) or tower._string_is_media(clean):
