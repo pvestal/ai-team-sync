@@ -274,6 +274,8 @@ def test_curated_receipt_withholds_connection_strings_before_paging(package, mon
     r"https:\\svc:dummy-password@example.test/x", r"https:/\svc:dummy-password@example.test/x",
     "https:⁄⁄svc:dummy-password@example.test/x", "ht\ttps:svc:dummy-password@example.test/x",
     "wss:svc:dummy-password@example.test/x", r"\\svc:dummy-password@example.test/x",
+    r"\\tom:dummy-password@example.test/x", r"\\rob:dummy-password@example.test/x",
+    r"\\nick:dummy-password@example.test/x",
 ])
 def test_connection_userinfo_never_survives_document_slicing(package, monkeypatch, url):
     raw = json.dumps({"url": url}).encode()

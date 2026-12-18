@@ -339,13 +339,14 @@ def _served_text(text: str) -> str:
     raw = _ESCAPED_SLASH.sub("/", text)
     for value in (raw, tower._decode_escapes(raw)):
         form = _ESCAPED_SLASH.sub("/", unicodedata.normalize("NFKC", value))
-        authority = _URL_ESCAPED_SPACE.sub("", form).translate(_URL_PUNCTUATION)
-        # Browsers repair a missing or reversed slash after a special scheme. Any later @
-        # may belong to that authority. Inspect the whole bounded document before paging.
-        before_at = authority.rpartition("@")[0]
-        if (_CONNECTION_SCHEME.search(form) or _PASSWORD_FIELD.search(form) or "//" in before_at
-                or _BROWSER_SCHEME.search(before_at)):
+        if _CONNECTION_SCHEME.search(form) or _PASSWORD_FIELD.search(form):
             return _CONNECTION_WITHHELD
+        # In one view a backslash is literal, in the other it may encode whitespace.
+        # Either view can withhold the whole document before paging.
+        for possible_url in (form, _URL_ESCAPED_SPACE.sub("", form)):
+            before_at = possible_url.translate(_URL_PUNCTUATION).rpartition("@")[0]
+            if "//" in before_at or _BROWSER_SCHEME.search(before_at):
+                return _CONNECTION_WITHHELD
     clean = tower.scrub(text)
     if tower._string_is_media(text) or tower._string_is_media(clean):
         return tower.MEDIA_WITHHELD
