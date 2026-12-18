@@ -214,6 +214,7 @@ def test_curated_package_exposes_only_pinned_records_and_receipts(package, monke
 
 @pytest.mark.parametrize("name,kind", [("quarantine/data.json", "measurement"), ("_work/raw.json", "measurement"),
                                        ("Quarantine-2026/receipt.json", "execution_receipt"),
+                                       ("quarantine2/receipt.json", "execution_receipt"),
                                        ("video.mp4", "report"), ("nested/governed.key", "provenance"),
                                        ("/outside.json", "revision"), ("../outside.json", "revision")])
 def test_curated_index_never_enrolls_private_or_binary_paths(package, monkeypatch, name, kind):
@@ -256,8 +257,27 @@ def test_curated_receipt_withholds_connection_strings_before_paging(package, mon
     (package / "receipt.json").write_bytes(raw)
     publish_index(package, monkeypatch, [{"path": "receipt.json", "sha256": digest(raw), "file_class": "execution_receipt"}])
     reply = read("receipt.json")
-    assert reply["text"].count("<redacted connection URL>") == 3
+    assert reply["text"] == evidence._CONNECTION_WITHHELD
     assert "dummy-" not in reply["text"] and reply["sha256"] == digest(raw)
+
+
+@pytest.mark.parametrize("url", [
+    "postgresql://svc:ab'dummy-password@db/x", 'postgresql://svc:ab"dummy-password@db/x',
+    "postgresql://svc:ab<dummy-password@db/x", "postgresql://svc:ab`dummy-password@db/x",
+    "clickhouse://svc:dummy-password@db/x", "ldap://svc:dummy-password@db/x",
+    "https://svc:dummy-password@example.test/x", "https:%2f%2fsvc:dummy-password%40example.test/x",
+])
+def test_connection_userinfo_never_survives_document_slicing(package, url):
+    raw = json.dumps({"url": url}).encode()
+    (package / "phase1.md").write_bytes(raw)
+    pages = []
+    offset = 0
+    while offset is not None:
+        reply = read("phase1.md", offset=offset, limit=2)
+        pages.append(reply["text"])
+        offset = reply["next_offset"]
+    assert "".join(pages) == evidence._CONNECTION_WITHHELD
+    assert reply["sha256"] == digest(raw)
 
 
 async def test_connector_identity_audit_and_response_bound(env, package):

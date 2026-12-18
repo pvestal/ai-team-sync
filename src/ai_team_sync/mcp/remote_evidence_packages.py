@@ -44,9 +44,11 @@ _PUBLIC_CLASSES = {
     "revision": (".json",),
 }
 _PRIVATE_PARTS = {"_work", "private", "quarantine", "quarantined", "restricted", PUBLICATION_INDEX.casefold()}
-_CONNECTION_URL = re.compile(
-    r"\b(?:postgres(?:ql)?|mysql|mariadb|mssql|oracle|redis(?:s)?|mongodb|amqp(?:s)?)"
-    r"(?:\+[a-z0-9_.-]+)?:(?:\\?/){2}[^\s\"'<>`]+", re.IGNORECASE)
+_CONNECTION_SCHEME = re.compile(
+    r"\b(?:postgres(?:ql)?|mysql|mariadb|mssql|oracle|redis(?:s)?|mongodb|amqp(?:s)?|clickhouse|ldaps?)"
+    r"(?:\+[a-z0-9_.-]+)?://", re.IGNORECASE)
+_URL_SCHEME = re.compile(r"\b[a-z][a-z0-9+.-]*://", re.IGNORECASE)
+_CONNECTION_WITHHELD = "<possible credential-bearing URL withheld>"
 
 LIST_TOOL = tower._tool(
     "list_evidence_packages", "List allowlisted Tower evidence packages and page through their published file index.",
@@ -186,8 +188,9 @@ def _publication(directory: int, digest: str) -> dict:
                 raise ValueError("invalid entry")
             path, kind, sha = row["path"], row["file_class"], row["sha256"]
             parts = _parts(path)
-            if (any(part.casefold() in _PRIVATE_PARTS or _PRIVATE_PARTS.intersection(re.split(r"[._-]", part.casefold()))
-                    for part in parts) or kind not in _PUBLIC_CLASSES
+            lowered = [part.casefold() for part in parts]
+            if (any(part in _PRIVATE_PARTS or any(secret in part for secret in ("quarantin", "_work", "private", "restricted"))
+                    for part in lowered) or kind not in _PUBLIC_CLASSES
                     or not path.endswith(_PUBLIC_CLASSES[kind]) or not _SHA256.fullmatch(sha) or parts in files):
                 raise ValueError("unsupported or duplicate entry")
             files[parts] = row
@@ -328,8 +331,13 @@ def list_packages(arguments: dict) -> dict:
 
 
 def _served_text(text: str) -> str:
-    clean = tower.scrub(_CONNECTION_URL.sub("<redacted connection URL>", text))
-    clean = _CONNECTION_URL.sub("<redacted connection URL>", clean)
+    raw = text.replace(r"\/", "/")
+    for form in (raw, tower._decode_escapes(raw).replace(r"\/", "/")):
+        if _CONNECTION_SCHEME.search(form) or any("@" in token and _URL_SCHEME.search(token) for token in form.split()):
+            # Boundaries inside userinfo are ambiguous after JSON or URI decoding.
+            # Withhold the view instead of exposing a password suffix past a quote.
+            return _CONNECTION_WITHHELD
+    clean = tower.scrub(text)
     if tower._string_is_media(text) or tower._string_is_media(clean):
         return tower.MEDIA_WITHHELD
     return clean
