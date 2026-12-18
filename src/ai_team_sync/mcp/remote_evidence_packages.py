@@ -18,6 +18,8 @@ from . import remote_tower as tower
 
 ROOT = Path("/opt/tower-evidence")
 ALLOWLIST_ENV = "ATS_REMOTE_EVIDENCE_PACKAGES"
+INDEX_PINS_ENV = "ATS_REMOTE_EVIDENCE_INDEX_PINS"
+PUBLICATION_INDEX = "EVIDENCE_INDEX.json"
 DEFAULT_PACKAGE = "rubric-extract-2026-12-06"
 MAX_FILE_BYTES = 256 * 1024
 MAX_QUERY_BYTES = 64 * 1024
@@ -34,6 +36,14 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 _BINARY_CONTROLS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+_PUBLIC_CLASSES = {
+    "report": (".md", ".txt"),
+    "measurement": (".json",),
+    "execution_receipt": (".json",),
+    "provenance": (".json",),
+    "revision": (".json",),
+}
+_PRIVATE_PARTS = {"_work", "private", "quarantine", "quarantined", "restricted", PUBLICATION_INDEX.casefold()}
 
 LIST_TOOL = tower._tool(
     "list_evidence_packages", "List allowlisted Tower evidence packages and page through their published file index.",
@@ -62,6 +72,17 @@ def _allowlist() -> tuple[str, ...]:
     if len(names) > MAX_PACKAGES or any(not _PACKAGE.fullmatch(name) or tower.scrub(name) != name for name in names):
         raise tower.NotConfigured("The evidence package allowlist is invalid.")
     return names
+
+
+def _index_pins() -> dict[str, str]:
+    pins = {}
+    for entry in filter(None, (part.strip() for part in os.getenv(INDEX_PINS_ENV, "").split(","))):
+        package, sep, digest = entry.partition("=")
+        if (not sep or not _PACKAGE.fullmatch(package) or not _SHA256.fullmatch(digest)
+                or package in pins or len(pins) >= MAX_PACKAGES):
+            raise tower.NotConfigured("The evidence index pins are invalid.")
+        pins[package] = digest
+    return pins
 
 
 def _parts(path: str) -> tuple[str, ...]:
@@ -115,11 +136,11 @@ def _file_class(parts: tuple[str, ...]) -> str | None:
     return None
 
 
-def _read_text(directory: int, name: str, cap: int) -> tuple[bytes, str, os.stat_result]:
+def _read_text(directory: int, name: str, cap: int, *, single_link: bool = False) -> tuple[bytes, str, os.stat_result]:
     fd = os.open(name, _FILE_FLAGS, dir_fd=directory)
     try:
         before = os.fstat(fd)
-        if not stat.S_ISREG(before.st_mode):
+        if not stat.S_ISREG(before.st_mode) or (single_link and before.st_nlink != 1):
             raise OSError("expected a regular file")
         if before.st_size > cap:
             raise tower.BadArgument("EVIDENCE_FILE_TOO_LARGE: artifact exceeds its file-class limit.")
@@ -139,6 +160,32 @@ def _read_text(directory: int, name: str, cap: int) -> tuple[bytes, str, os.stat
     if _BINARY_CONTROLS.search(text):
         raise tower.BadArgument("EVIDENCE_INVALID_TEXT: artifact must be UTF-8 text.")
     return raw, text, before
+
+
+def _publication(directory: int, digest: str) -> dict:
+    try:
+        raw, text, _ = _read_text(directory, PUBLICATION_INDEX, MAX_QUERY_BYTES, single_link=True)
+        if hashlib.sha256(raw).hexdigest() != digest:
+            raise ValueError("index digest mismatch")
+        document = json.loads(text)
+        if document["schema"] != "tower-evidence-index@1" or set(document) != {"schema", "files"}:
+            raise ValueError("unsupported index schema")
+        rows = document["files"]
+        if not isinstance(rows, list) or len(rows) > MAX_INDEX_ENTRIES:
+            raise ValueError("index over budget")
+        files = {}
+        for row in rows:
+            if not isinstance(row, dict) or set(row) != {"path", "sha256", "file_class"}:
+                raise ValueError("invalid entry")
+            path, kind, sha = row["path"], row["file_class"], row["sha256"]
+            parts = _parts(path)
+            if (any(part.casefold() in _PRIVATE_PARTS for part in parts) or kind not in _PUBLIC_CLASSES
+                    or not path.endswith(_PUBLIC_CLASSES[kind]) or not _SHA256.fullmatch(sha) or parts in files):
+                raise ValueError("unsupported or duplicate entry")
+            files[parts] = row
+        return files
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        raise tower.BadArgument("EVIDENCE_PUBLICATION_INVALID: expected a valid, pinned evidence index.") from None
 
 
 def _manifest(directory: int) -> dict:
@@ -171,18 +218,20 @@ def _query_provenance(directory: int, name: str, sha256: str, file_class: str) -
     return {**hashes, "executed_by": shown_author}
 
 
-def _artifact(directory: int, parts: tuple[str, ...], file_class: str) -> tuple[dict, str, dict]:
+def _artifact(directory: int, parts: tuple[str, ...], file_class: str, *, pinned_sha: str | None = None) -> tuple[dict, str, dict]:
     name = parts[-1]
     is_query = file_class in ("query_text", "aggregate_query_result")
     cap = MAX_QUERY_BYTES if is_query or name == "MANIFEST.json" else MAX_FILE_BYTES
-    raw, text, info = _read_text(directory, name, cap)
-    if name == "MANIFEST.json":
+    raw, text, info = _read_text(directory, name, cap, single_link=pinned_sha is not None)
+    sha256 = hashlib.sha256(raw).hexdigest()
+    if pinned_sha is not None and sha256 != pinned_sha:
+        raise tower.BadArgument("EVIDENCE_SHA256_MISMATCH: artifact bytes differ from its publication index.")
+    if name == "MANIFEST.json" or (pinned_sha is not None and name.endswith(".json")):
         try:
             if not isinstance(json.loads(text), (dict, list)):
                 raise ValueError("expected an object or array")
         except (ValueError, RecursionError):
             raise tower.BadArgument("EVIDENCE_MANIFEST_INVALID: manifest must be a JSON object or array.") from None
-    sha256 = hashlib.sha256(raw).hexdigest()
     provenance = _query_provenance(directory, name, sha256, file_class) if is_query else {}
     metadata = {"path": "/".join(parts), "bytes": len(raw), "sha256": sha256,
                 "mtime": datetime.fromtimestamp(info.st_mtime, timezone.utc).isoformat(), "file_class": file_class}
@@ -220,8 +269,23 @@ def _index(directory: int, prefix: tuple[str, ...], visited) -> list[dict]:
     return files
 
 
+def _published_files(directory: int, publication_sha: str, visited) -> list[dict]:
+    files = []
+    for parts, row in _publication(directory, publication_sha).items():
+        if next(visited) > MAX_INDEX_ENTRIES:
+            raise tower.BadArgument("EVIDENCE_INDEX_TOO_LARGE: package index exceeds its scan budget.")
+        try:
+            with _directory(parts[:-1], directory) as parent:
+                metadata, _, _ = _artifact(parent, parts, row["file_class"], pinned_sha=row["sha256"])
+        except (OSError, tower.BadArgument):
+            continue
+        files.append(metadata)
+    return files
+
+
 def list_packages(arguments: dict) -> dict:
     names = _allowlist()
+    pins = _index_pins()
     name = arguments.get("package")
     if name is not None and name not in names:
         raise tower.BadArgument("EVIDENCE_PACKAGE_NOT_ALLOWED: package is outside the connector allowlist.")
@@ -229,16 +293,20 @@ def list_packages(arguments: dict) -> dict:
     limit = tower._int(arguments, "limit", hi=MAX_INDEX_PAGE, default=MAX_INDEX_PAGE)
     packages, total, visited = [], 0, count(1)
     for name in (name,) if name is not None else names:
+        publication_sha = pins.get(name)
         try:
             with _package(name) as directory:
-                files = sorted(_index(directory, (), visited), key=lambda row: row["path"])
+                found = (_published_files(directory, publication_sha, visited) if publication_sha
+                         else _index(directory, (), visited))
+                files = sorted(found, key=lambda row: row["path"])
         except (_PackageUnavailable, OSError):
             packages.append({"package": name, "status": "unavailable", "total_bytes": None,
                              "file_count": None, "files": []})
             continue
         start, end = max(0, offset - total), max(0, offset + limit - total)
         packages.append({"package": name, "total_bytes": sum(row["bytes"] for row in files),
-                         "file_count": len(files), "files": files[start:end]})
+                         "file_count": len(files), "files": files[start:end],
+                         **({"publication_sha256": publication_sha} if publication_sha else {})})
         total += len(files)
     return {"packages": packages, "total_files": total, "offset": offset,
             "next_offset": offset + limit if offset + limit < total else None}
@@ -256,15 +324,22 @@ def read_file(arguments: dict) -> dict:
     if name not in _allowlist():
         raise tower.BadArgument("EVIDENCE_PACKAGE_NOT_ALLOWED: package is outside the connector allowlist.")
     parts = _parts(arguments["path"])
-    file_class = _file_class(parts)
-    if file_class is None:
+    publication_sha = _index_pins().get(name)
+    file_class = None if publication_sha else _file_class(parts)
+    if publication_sha is None and file_class is None:
         raise tower.BadArgument("EVIDENCE_CLASS_REFUSED: artifact class is outside the published scope.")
     offset = tower._int(arguments, "offset", lo=0, default=0)
     limit = tower._int(arguments, "limit", hi=MAX_PAGE_BYTES, default=MAX_PAGE_BYTES)
     with _package(name) as package:
+        pinned_sha = None
+        if publication_sha:
+            entry = _publication(package, publication_sha).get(parts)
+            if not entry:
+                raise tower.BadArgument("EVIDENCE_CLASS_REFUSED: artifact is outside the publication index.")
+            file_class, pinned_sha = entry["file_class"], entry["sha256"]
         try:
             with _directory(parts[:-1], package) as parent:
-                metadata, text, provenance = _artifact(parent, parts, file_class)
+                metadata, text, provenance = _artifact(parent, parts, file_class, pinned_sha=pinned_sha)
         except OSError:
             raise tower.BadArgument("EVIDENCE_FILE_UNAVAILABLE: artifact is unavailable.") from None
 
@@ -284,6 +359,7 @@ def read_file(arguments: dict) -> dict:
     return {"package": name, **metadata, "total_bytes": metadata["bytes"], "served_total_bytes": len(served),
             "byte_range": {"start": offset, "end_exclusive": end}, "encoding": encoding, "text": content,
             "next_offset": end if end < len(served) else None,
+            **({"publication_sha256": publication_sha} if publication_sha else {}),
             **({"query_provenance": provenance} if provenance else {})}
 
 

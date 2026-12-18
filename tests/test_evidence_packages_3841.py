@@ -180,6 +180,73 @@ def test_paging_whole_file_hash_and_redaction(package):
         read("phase1.md", offset=len(shown) + 1)
 
 
+def publish_index(root, monkeypatch, rows):
+    raw = json.dumps({"schema": "tower-evidence-index@1", "files": rows}).encode()
+    (root / "EVIDENCE_INDEX.json").write_bytes(raw)
+    monkeypatch.setenv(evidence.INDEX_PINS_ENV, f"{PACKAGE}={digest(raw)}")
+
+
+def test_curated_package_exposes_only_pinned_records_and_receipts(package, monkeypatch):
+    receipt = b'{"execution_id":"demo","token":"secret-from-the-original","elapsed_s":2}'
+    report = b"Review outcome\n"
+    (package / "receipt.json").write_bytes(receipt)
+    (package / "report.md").write_bytes(report)
+    (package / "unreviewed.md").write_text("not in the publication index")
+    publish_index(package, monkeypatch, [
+        {"path": "receipt.json", "sha256": digest(receipt), "file_class": "execution_receipt"},
+        {"path": "report.md", "sha256": digest(report), "file_class": "report"},
+    ])
+    listed = evidence.list_packages({"package": PACKAGE, "limit": 1})
+    assert listed["next_offset"] == 1
+    assert listed["packages"][0]["files"][0]["sha256"] == digest(receipt)
+    returned = read("receipt.json")
+    assert returned["file_class"] == "execution_receipt" and returned["sha256"] == digest(receipt)
+    assert returned["publication_sha256"] == listed["packages"][0]["publication_sha256"]
+    assert "secret-from-the-original" not in returned["text"]
+    assert "<redacted>" in returned["text"]
+    with pytest.raises(BadArgument, match="EVIDENCE_CLASS_REFUSED"):
+        read("unreviewed.md")
+    (package / "receipt.json").write_text('{"execution_id":"other"}')
+    with pytest.raises(BadArgument, match="EVIDENCE_SHA256_MISMATCH"):
+        read("receipt.json")
+    assert [row["path"] for row in evidence.list_packages({})["packages"][0]["files"]] == ["report.md"]
+
+
+@pytest.mark.parametrize("name,kind", [("quarantine/data.json", "measurement"), ("_work/raw.json", "measurement"),
+                                       ("video.mp4", "report"), ("nested/governed.key", "provenance"),
+                                       ("/outside.json", "revision"), ("../outside.json", "revision")])
+def test_curated_index_never_enrolls_private_or_binary_paths(package, monkeypatch, name, kind):
+    publish_index(package, monkeypatch, [{"path": name, "sha256": "a" * 64, "file_class": kind}])
+    with pytest.raises(BadArgument, match="EVIDENCE_PUBLICATION_INVALID"):
+        evidence.list_packages({"package": PACKAGE})
+
+
+def test_publication_mismatch_never_falls_back_to_legacy_discovery(package, monkeypatch):
+    (package / "private.md").write_text("private")
+    publish_index(package, monkeypatch, [])
+    (package / "EVIDENCE_INDEX.json").write_text("{}")
+    with pytest.raises(BadArgument, match="EVIDENCE_PUBLICATION_INVALID"):
+        read("private.md")
+    with pytest.raises(BadArgument, match="EVIDENCE_PUBLICATION_INVALID"):
+        evidence.list_packages({})
+
+
+def test_curated_publication_refuses_linked_records_and_embedded_media(package, monkeypatch):
+    outside = package.parent / "outside.json"
+    outside.write_bytes(b'{"note":"outside"}')
+    os.link(outside, package / "linked.json")
+    encoded_png = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"123").decode()
+    media = json.dumps({"image": "data:image/png;base64," + encoded_png}).encode()
+    (package / "media.json").write_bytes(media)
+    publish_index(package, monkeypatch, [
+        {"path": "linked.json", "sha256": digest(outside.read_bytes()), "file_class": "provenance"},
+        {"path": "media.json", "sha256": digest(media), "file_class": "measurement"},
+    ])
+    with pytest.raises(BadArgument, match="EVIDENCE_FILE_UNAVAILABLE"):
+        read("linked.json")
+    assert read("media.json")["text"] == "<embedded media withheld>"
+
+
 async def test_connector_identity_audit_and_response_bound(env, package):
     (package / "phase1.md").write_text("\t" * evidence.MAX_PAGE_BYTES + "end")
     async with serve(env) as client:
