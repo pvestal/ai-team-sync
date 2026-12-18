@@ -276,16 +276,18 @@ def test_curated_receipt_withholds_connection_strings_before_paging(package, mon
     "wss:svc:dummy-password@example.test/x", r"\\svc:dummy-password@example.test/x",
     r"\\tom:dummy-password@example.test/x", r"\\rob:dummy-password@example.test/x",
     r"\\nick:dummy-password@example.test/x",
+    r"\/tom:dummy-password@example.test", r"\\/rob:dummy-password@example.test",
+    r"see \/nick:dummy-password@example.test", r"\/svc:dummy-password@localhost:5432",
 ])
-def test_connection_userinfo_never_survives_document_slicing(package, monkeypatch, url):
-    raw = json.dumps({"url": url}).encode()
-    (package / "measurement.json").write_bytes(raw)
-    publish_index(package, monkeypatch, [{"path": "measurement.json", "sha256": digest(raw),
-                                        "file_class": "measurement"}])
+@pytest.mark.parametrize("path,kind", [("measurement.json", "measurement"), ("report.md", "report")])
+def test_connection_userinfo_never_survives_document_slicing(package, monkeypatch, url, path, kind):
+    raw = (json.dumps({"url": url}, ensure_ascii=False) if kind == "measurement" else url).encode()
+    (package / path).write_bytes(raw)
+    publish_index(package, monkeypatch, [{"path": path, "sha256": digest(raw), "file_class": kind}])
     pages = []
     offset = 0
     while offset is not None:
-        reply = read("measurement.json", offset=offset, limit=2)
+        reply = read(path, offset=offset, limit=2)
         pages.append(reply["text"])
         offset = reply["next_offset"]
     assert "".join(pages) == evidence._CONNECTION_WITHHELD

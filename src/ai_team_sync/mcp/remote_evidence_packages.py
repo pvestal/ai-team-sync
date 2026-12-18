@@ -48,7 +48,6 @@ _PRIVATE_PARTS = {"_work", "private", "quarantine", "quarantined", "restricted",
 _CONNECTION_SCHEME = re.compile(
     r"(?:postgres(?:ql)?|mysql|mariadb|mssql|oracle|redis(?:s)?|mongodb|amqp(?:s)?|clickhouse|ldaps?)"
     r"(?:\+[a-z0-9_.-]+)?://", re.IGNORECASE)
-_ESCAPED_SLASH = re.compile(r"\\+/")
 _PASSWORD_FIELD = re.compile(r"(?<![A-Za-z0-9])pwd[\"']?\s*[:=]", re.IGNORECASE)
 _BROWSER_SCHEME = re.compile(r"(?:https?|ftp|wss?|file):", re.IGNORECASE)
 _URL_ESCAPED_SPACE = re.compile(r"\\+[trn]")
@@ -336,16 +335,17 @@ def list_packages(arguments: dict) -> dict:
 
 
 def _served_text(text: str) -> str:
-    raw = _ESCAPED_SLASH.sub("/", text)
-    for value in (raw, tower._decode_escapes(raw)):
-        form = _ESCAPED_SLASH.sub("/", unicodedata.normalize("NFKC", value))
-        if _CONNECTION_SCHEME.search(form) or _PASSWORD_FIELD.search(form):
+    for value in (text, tower._decode_escapes(text)):
+        form = unicodedata.normalize("NFKC", value)
+        if _PASSWORD_FIELD.search(form):
             return _CONNECTION_WITHHELD
         # In one view a backslash is literal, in the other it may encode whitespace.
         # Either view can withhold the whole document before paging.
         for possible_url in (form, _URL_ESCAPED_SPACE.sub("", form)):
-            before_at = possible_url.translate(_URL_PUNCTUATION).rpartition("@")[0]
-            if "//" in before_at or _BROWSER_SCHEME.search(before_at):
+            authority = possible_url.translate(_URL_PUNCTUATION)
+            before_at = authority.rpartition("@")[0]
+            if (_CONNECTION_SCHEME.search(authority) or "//" in before_at
+                    or _BROWSER_SCHEME.search(before_at)):
                 return _CONNECTION_WITHHELD
     clean = tower.scrub(text)
     if tower._string_is_media(text) or tower._string_is_media(clean):
