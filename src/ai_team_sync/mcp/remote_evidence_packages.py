@@ -44,6 +44,9 @@ _PUBLIC_CLASSES = {
     "revision": (".json",),
 }
 _PRIVATE_PARTS = {"_work", "private", "quarantine", "quarantined", "restricted", PUBLICATION_INDEX.casefold()}
+_CONNECTION_URL = re.compile(
+    r"\b(?:postgres(?:ql)?|mysql|mariadb|mssql|oracle|redis(?:s)?|mongodb|amqp(?:s)?)"
+    r"(?:\+[a-z0-9_.-]+)?:(?:\\?/){2}[^\s\"'<>`]+", re.IGNORECASE)
 
 LIST_TOOL = tower._tool(
     "list_evidence_packages", "List allowlisted Tower evidence packages and page through their published file index.",
@@ -63,6 +66,10 @@ TOOLS = (LIST_TOOL, READ_TOOL)
 
 
 class _PackageUnavailable(tower.BadArgument):
+    pass
+
+
+class _PublicationInvalid(tower.BadArgument):
     pass
 
 
@@ -179,13 +186,14 @@ def _publication(directory: int, digest: str) -> dict:
                 raise ValueError("invalid entry")
             path, kind, sha = row["path"], row["file_class"], row["sha256"]
             parts = _parts(path)
-            if (any(part.casefold() in _PRIVATE_PARTS for part in parts) or kind not in _PUBLIC_CLASSES
+            if (any(part.casefold() in _PRIVATE_PARTS or _PRIVATE_PARTS.intersection(re.split(r"[._-]", part.casefold()))
+                    for part in parts) or kind not in _PUBLIC_CLASSES
                     or not path.endswith(_PUBLIC_CLASSES[kind]) or not _SHA256.fullmatch(sha) or parts in files):
                 raise ValueError("unsupported or duplicate entry")
             files[parts] = row
         return files
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
-        raise tower.BadArgument("EVIDENCE_PUBLICATION_INVALID: expected a valid, pinned evidence index.") from None
+        raise _PublicationInvalid("EVIDENCE_PUBLICATION_INVALID: expected a valid, pinned evidence index.") from None
 
 
 def _manifest(directory: int) -> dict:
@@ -231,7 +239,8 @@ def _artifact(directory: int, parts: tuple[str, ...], file_class: str, *, pinned
             if not isinstance(json.loads(text), (dict, list)):
                 raise ValueError("expected an object or array")
         except (ValueError, RecursionError):
-            raise tower.BadArgument("EVIDENCE_MANIFEST_INVALID: manifest must be a JSON object or array.") from None
+            code = "EVIDENCE_MANIFEST_INVALID" if name == "MANIFEST.json" else "EVIDENCE_INVALID_JSON"
+            raise tower.BadArgument(f"{code}: artifact must be a JSON object or array.") from None
     provenance = _query_provenance(directory, name, sha256, file_class) if is_query else {}
     metadata = {"path": "/".join(parts), "bytes": len(raw), "sha256": sha256,
                 "mtime": datetime.fromtimestamp(info.st_mtime, timezone.utc).isoformat(), "file_class": file_class}
@@ -286,13 +295,13 @@ def _published_files(directory: int, publication_sha: str, visited) -> list[dict
 def list_packages(arguments: dict) -> dict:
     names = _allowlist()
     pins = _index_pins()
-    name = arguments.get("package")
-    if name is not None and name not in names:
+    requested = arguments.get("package")
+    if requested is not None and requested not in names:
         raise tower.BadArgument("EVIDENCE_PACKAGE_NOT_ALLOWED: package is outside the connector allowlist.")
     offset = tower._int(arguments, "offset", lo=0, hi=MAX_INDEX_ENTRIES, default=0)
     limit = tower._int(arguments, "limit", hi=MAX_INDEX_PAGE, default=MAX_INDEX_PAGE)
     packages, total, visited = [], 0, count(1)
-    for name in (name,) if name is not None else names:
+    for name in (requested,) if requested is not None else names:
         publication_sha = pins.get(name)
         try:
             with _package(name) as directory:
@@ -301,6 +310,12 @@ def list_packages(arguments: dict) -> dict:
                 files = sorted(found, key=lambda row: row["path"])
         except (_PackageUnavailable, OSError):
             packages.append({"package": name, "status": "unavailable", "total_bytes": None,
+                             "file_count": None, "files": []})
+            continue
+        except _PublicationInvalid:
+            if requested is not None:
+                raise
+            packages.append({"package": name, "status": "invalid_publication", "total_bytes": None,
                              "file_count": None, "files": []})
             continue
         start, end = max(0, offset - total), max(0, offset + limit - total)
@@ -313,7 +328,8 @@ def list_packages(arguments: dict) -> dict:
 
 
 def _served_text(text: str) -> str:
-    clean = tower.scrub(text)
+    clean = tower.scrub(_CONNECTION_URL.sub("<redacted connection URL>", text))
+    clean = _CONNECTION_URL.sub("<redacted connection URL>", clean)
     if tower._string_is_media(text) or tower._string_is_media(clean):
         return tower.MEDIA_WITHHELD
     return clean

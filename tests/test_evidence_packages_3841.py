@@ -213,6 +213,7 @@ def test_curated_package_exposes_only_pinned_records_and_receipts(package, monke
 
 
 @pytest.mark.parametrize("name,kind", [("quarantine/data.json", "measurement"), ("_work/raw.json", "measurement"),
+                                       ("Quarantine-2026/receipt.json", "execution_receipt"),
                                        ("video.mp4", "report"), ("nested/governed.key", "provenance"),
                                        ("/outside.json", "revision"), ("../outside.json", "revision")])
 def test_curated_index_never_enrolls_private_or_binary_paths(package, monkeypatch, name, kind):
@@ -228,7 +229,8 @@ def test_publication_mismatch_never_falls_back_to_legacy_discovery(package, monk
     with pytest.raises(BadArgument, match="EVIDENCE_PUBLICATION_INVALID"):
         read("private.md")
     with pytest.raises(BadArgument, match="EVIDENCE_PUBLICATION_INVALID"):
-        evidence.list_packages({})
+        evidence.list_packages({"package": PACKAGE})
+    assert evidence.list_packages({})["packages"][0]["status"] == "invalid_publication"
 
 
 def test_curated_publication_refuses_linked_records_and_embedded_media(package, monkeypatch):
@@ -245,6 +247,17 @@ def test_curated_publication_refuses_linked_records_and_embedded_media(package, 
     with pytest.raises(BadArgument, match="EVIDENCE_FILE_UNAVAILABLE"):
         read("linked.json")
     assert read("media.json")["text"] == "<embedded media withheld>"
+
+
+def test_curated_receipt_withholds_connection_strings_before_paging(package, monkeypatch):
+    raw = (b'{"connection":"postgresql+asyncpg://svc:dummy-PG-password@localhost/x",'
+           b'"log":"worker handed back redis://:dummy-redis-password@localhost/0",'
+           b'"escaped":"postgresql:\\/\\/svc:dummy-json-password@localhost/y"}')
+    (package / "receipt.json").write_bytes(raw)
+    publish_index(package, monkeypatch, [{"path": "receipt.json", "sha256": digest(raw), "file_class": "execution_receipt"}])
+    reply = read("receipt.json")
+    assert reply["text"].count("<redacted connection URL>") == 3
+    assert "dummy-" not in reply["text"] and reply["sha256"] == digest(raw)
 
 
 async def test_connector_identity_audit_and_response_bound(env, package):
