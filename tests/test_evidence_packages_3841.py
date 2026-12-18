@@ -266,18 +266,29 @@ def test_curated_receipt_withholds_connection_strings_before_paging(package, mon
     "postgresql://svc:ab<dummy-password@db/x", "postgresql://svc:ab`dummy-password@db/x",
     "clickhouse://svc:dummy-password@db/x", "ldap://svc:dummy-password@db/x",
     "https://svc:dummy-password@example.test/x", "https:%2f%2fsvc:dummy-password%40example.test/x",
+    "_postgresql://svc:dummy-password@db/sandbox_", "1https://svc:dummy-password@example.test/x",
+    "éhttps://svc:dummy-password@example.test/x", "//svc:dummy-password@example.test/x",
+    "https://svc:dummy password@example.test/x", "https://svc:dummy-password＠example.test/x",
+    "//svc:dummy\npassword@example.test/x", "Server=local;Uid=svc;Pwd=dummy-password",
 ])
-def test_connection_userinfo_never_survives_document_slicing(package, url):
+def test_connection_userinfo_never_survives_document_slicing(package, monkeypatch, url):
     raw = json.dumps({"url": url}).encode()
-    (package / "phase1.md").write_bytes(raw)
+    (package / "measurement.json").write_bytes(raw)
+    publish_index(package, monkeypatch, [{"path": "measurement.json", "sha256": digest(raw),
+                                        "file_class": "measurement"}])
     pages = []
     offset = 0
     while offset is not None:
-        reply = read("phase1.md", offset=offset, limit=2)
+        reply = read("measurement.json", offset=offset, limit=2)
         pages.append(reply["text"])
         offset = reply["next_offset"]
     assert "".join(pages) == evidence._CONNECTION_WITHHELD
     assert reply["sha256"] == digest(raw)
+
+
+def test_plain_https_link_and_standalone_email_are_readable():
+    for value in ("Read https://example.test/info", "Contact owner@example.test"):
+        assert evidence._served_text(value) == value
 
 
 async def test_connector_identity_audit_and_response_bound(env, package):

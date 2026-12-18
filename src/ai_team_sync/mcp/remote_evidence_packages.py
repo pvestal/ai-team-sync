@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import unicodedata
 
 from mcp.types import TextContent
 
@@ -45,9 +46,10 @@ _PUBLIC_CLASSES = {
 }
 _PRIVATE_PARTS = {"_work", "private", "quarantine", "quarantined", "restricted", PUBLICATION_INDEX.casefold()}
 _CONNECTION_SCHEME = re.compile(
-    r"\b(?:postgres(?:ql)?|mysql|mariadb|mssql|oracle|redis(?:s)?|mongodb|amqp(?:s)?|clickhouse|ldaps?)"
+    r"(?:postgres(?:ql)?|mysql|mariadb|mssql|oracle|redis(?:s)?|mongodb|amqp(?:s)?|clickhouse|ldaps?)"
     r"(?:\+[a-z0-9_.-]+)?://", re.IGNORECASE)
-_URL_SCHEME = re.compile(r"\b[a-z][a-z0-9+.-]*://", re.IGNORECASE)
+_ESCAPED_SLASH = re.compile(r"\\+/")
+_PASSWORD_FIELD = re.compile(r"(?<![A-Za-z0-9])pwd[\"']?\s*[:=]", re.IGNORECASE)
 _CONNECTION_WITHHELD = "<possible credential-bearing URL withheld>"
 
 LIST_TOOL = tower._tool(
@@ -331,11 +333,14 @@ def list_packages(arguments: dict) -> dict:
 
 
 def _served_text(text: str) -> str:
-    raw = text.replace(r"\/", "/")
-    for form in (raw, tower._decode_escapes(raw).replace(r"\/", "/")):
-        if _CONNECTION_SCHEME.search(form) or any("@" in token and _URL_SCHEME.search(token) for token in form.split()):
-            # Boundaries inside userinfo are ambiguous after JSON or URI decoding.
-            # Withhold the view instead of exposing a password suffix past a quote.
+    raw = _ESCAPED_SLASH.sub("/", text)
+    for value in (raw, tower._decode_escapes(raw)):
+        form = _ESCAPED_SLASH.sub("/", unicodedata.normalize("NFKC", value))
+        start = form.find("//")
+        # A possible authority delimiter and later @ may have quoting or whitespace between them.
+        # Withhold the entire bounded document before paging. This also covers protocol-relative URLs.
+        if (_CONNECTION_SCHEME.search(form) or _PASSWORD_FIELD.search(form)
+                or (start != -1 and form.find("@", start + 2) != -1)):
             return _CONNECTION_WITHHELD
     clean = tower.scrub(text)
     if tower._string_is_media(text) or tower._string_is_media(clean):
