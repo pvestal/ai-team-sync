@@ -16,6 +16,12 @@ AUTOSTART_MODULE = "ai_team_sync.hooks.session_autostart"
 CONTEXT_MODULE = "ai_team_sync.hooks.ats_context"
 INBOX_MODULE = "ai_team_sync.hooks.override_inbox"
 CALLER_MODULE = "ai_team_sync.hooks.pre_tool_use_ats_caller"
+# #3966: delivery of ATS messages to an open session at turn end and while idle. Opt-in: a deploy
+# leaves these entries exactly as it finds them ("keep"); "on" and "off" are explicit operator steps.
+WAKE_MODULE = "ai_team_sync.hooks.inbox_wake"
+# The waiter ends by itself after ATS_INBOX_WAKE_MAX_IDLE_S (default 4 h); the hook timeout is its backstop.
+WAKE_WAIT_TIMEOUT_S = 4 * 3600 + 300
+INBOX_WAKE_MODES = ("keep", "on", "off")
 # The ATS MCP server's tools as Claude Code names them (server "ai-team-sync").
 ATS_MCP_TOOL_MATCHER = "mcp__ai-team-sync__.*"
 
@@ -91,7 +97,32 @@ def _install_matched(
     events[event] = groups
 
 
-def install(settings_path: Path, python: str) -> None:
+def _set_inbox_wake(settings: dict[str, Any], python: str, mode: str) -> None:
+    """Add ("on") or remove ("off") the two Stop entries of hooks/inbox_wake; "keep" changes nothing.
+    Every other Stop hook stays where it is, in its order. Idempotent."""
+    if mode not in INBOX_WAKE_MODES:
+        raise ValueError(f"inbox wake mode must be one of {INBOX_WAKE_MODES}")
+    if mode == "keep":
+        return
+    events = settings.setdefault("hooks", {})
+    groups = _without_modules(list(events.get("Stop") or []), {WAKE_MODULE})
+    if mode == "on":
+        target = next((group for group in groups if not group.get("matcher")), None)
+        if target is None:
+            target = {"hooks": []}
+            groups.append(target)
+        target["hooks"] = list(target.get("hooks") or []) + [
+            {"type": "command", "command": f"{python} -m {WAKE_MODULE} stop", "timeout": 10},
+            {"type": "command", "command": f"{python} -m {WAKE_MODULE} wait",
+             "timeout": WAKE_WAIT_TIMEOUT_S, "asyncRewake": True},
+        ]
+    if groups:
+        events["Stop"] = groups
+    else:
+        events.pop("Stop", None)
+
+
+def install(settings_path: Path, python: str, inbox_wake: str = "keep") -> None:
     settings_path = Path(settings_path)
     if settings_path.exists():
         settings = json.loads(settings_path.read_text())
@@ -216,6 +247,8 @@ def install(settings_path: Path, python: str) -> None:
         {CALLER_MODULE},
     )
 
+    _set_inbox_wake(settings, python, inbox_wake)
+
     rendered = json.dumps(settings, indent=2) + "\n"
     if settings_path.exists() and settings_path.read_text() == rendered:
         return
@@ -236,9 +269,13 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--settings", type=Path, default=Path.home() / ".claude" / "settings.json")
     parser.add_argument("--python", required=True)
+    parser.add_argument("--inbox-wake", choices=INBOX_WAKE_MODES, default="keep",
+                        help="#3966: on = add the turn-end and idle wake-up Stop hooks, off = remove them, "
+                             "keep (default) = leave them as they are")
     args = parser.parse_args()
-    install(args.settings, args.python)
-    print(f"ATS Claude hooks installed in {args.settings}")
+    install(args.settings, args.python, args.inbox_wake)
+    print(f"ATS Claude hooks installed in {args.settings}"
+          + ("" if args.inbox_wake == "keep" else f" (inbox wake-up: {args.inbox_wake})"))
 
 
 if __name__ == "__main__":

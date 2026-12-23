@@ -53,6 +53,10 @@ def _resolve_session_id(cid: str = "") -> str | None:
         return None
 
 
+# Same window the MCP reply nudge uses (mcp/server._incoming_message_nudge).
+RECENTLY_SURFACED_S = 30
+
+
 def format_inbox(requests: list, session_id: str) -> str | None:
     """Render incoming pending override requests (this session as OWNER) into a
     one-block context note, or None if there are none. Pure — unit-testable."""
@@ -109,6 +113,15 @@ def main() -> None:
     session_id = _resolve_session_id(cid)
     if not session_id:
         sys.exit(0)
+    woken = False
+    try:
+        # #3966: a turn is starting, so the idle waiter of this session (hooks/inbox_wake) stands down;
+        # mail that arrives during the turn is delivered by the turn-end hook.
+        from ai_team_sync.hooks import inbox_wake
+        inbox_wake.retire_waiter(session_id)
+        woken = inbox_wake.WAKE_NOTE_MARK in str(payload.get("prompt") or "")
+    except Exception:
+        pass
     server = os.environ.get("ATS_SERVER_URL", "http://localhost:8400")
     try:
         import httpx
@@ -125,9 +138,18 @@ def main() -> None:
                 token = ""
             messages = []
             missing_capability = False
-            if token:
+            if token and woken:
+                # #3966: this turn was started by the wake-up hook, which has just delivered the new
+                # message. Reminders of older unacknowledged messages belong to the operator's own
+                # prompts, not to every wake.
+                pass
+            elif token:
+                # #3966: a message the turn-end or wake-up hook delivered seconds ago is not printed
+                # again by this prompt (UserPromptSubmit also fires on a wake turn). It is still
+                # repeated at later prompts until it is acknowledged, as before.
                 response = client.get(
                     f"{server}/api/sessions/{session_id}/messages",
+                    params={"exclude_surfaced_within_seconds": RECENTLY_SURFACED_S},
                     headers={"X-ATS-Approval-Token": token})
                 if response.status_code == 200:
                     messages = response.json()

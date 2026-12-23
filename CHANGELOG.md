@@ -3,6 +3,16 @@
 ## [Unreleased]
 
 ### Added
+- **Wake-up of open Claude Code sessions for ATS messages (#3966).** New Stop hooks
+  (`ai_team_sync.hooks.inbox_wake`) deliver a never-shown message at the end of the
+  turn it arrived in, or by one bounded wake-up while the session sits idle, using
+  the existing inbox, surface receipts (`claude_stop`, `claude_async_rewake`),
+  heartbeat and session identity. Open interactive sessions only; one delivery per
+  message; at most 4 idle wakes per session per hour; exited sessions are never
+  resumed and no permission changes. Opt-in:
+  `scripts/install-claude-hooks.py --inbox-wake on|off` (a deploy keeps the current
+  state). The prompt hook no longer reprints a message surfaced in the last 30
+  seconds. See [docs/inbox-wake.md](docs/inbox-wake.md).
 - **Restart safety gate (#3580).** `ats safe-restart <unit>` takes a lease (one
   active lease per unit, enforced by the database), asks the service to drain,
   waits until its in-flight, active-job and GPU-queue probes are clear, renews the
