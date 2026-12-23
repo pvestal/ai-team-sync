@@ -27,9 +27,11 @@ Rules, each verified in isolation before release (ATS decisions of 2026-12-22 on
   one delivery           a message is delivered by these hooks at most once. The claim is an exclusive
                          file per (session, message), so the turn-end hook and a waiter can never both
                          take it; only messages ATS has not recorded as surfaced on any channel qualify.
-  bounded wakes          at most ATS_INBOX_WAKE_MAX_PER_HOUR idle wakes per session in any hour
-                         (default 4). A message over the allowance stays pending and is delivered at
-                         the next turn end or prompt, as before.
+  bounded wakes          at most wake_limit() idle wakes per session in any hour (default 20): a guard
+                         against two agents waking each other without end, set high enough that
+                         ordinary coordination never meets it. The limit is read again on every
+                         poll, so a change reaches a waiter that is already running. A message over
+                         the allowance stays pending and is delivered at the next turn end or prompt.
   one waiter             every Stop starts a waiter; the newest retires the older ones, and the prompt
                          hook retires it when the operator types.
   no orphan              Claude Code ends the waiter on a normal exit. After a kill it would live on,
@@ -55,7 +57,7 @@ from pathlib import Path
 POLL_S = 20.0
 HEARTBEAT_S = 240.0
 MAX_IDLE_S = 4 * 3600.0
-MAX_PER_HOUR = 4
+MAX_PER_HOUR = 20
 WINDOW_S = 3600.0
 INTERACTIVE_ENTRYPOINTS = ("cli",)
 STOP_CHANNEL = "claude_stop"
@@ -72,11 +74,24 @@ def _number(name: str, default: float) -> float:
         return default
 
 
+def _config_dir() -> Path:
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ai-team-sync"
+
+
 def disabled() -> bool:
     if (os.environ.get("ATS_INBOX_WAKE") or "").strip().lower() in ("0", "off", "false", "no"):
         return True
-    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ai-team-sync"
-    return (config / "inbox-wake.disabled").exists()
+    return (_config_dir() / "inbox-wake.disabled").exists()
+
+
+def wake_limit() -> int:
+    """Idle wakes allowed per session in any hour. Read on every poll: the number in
+    ~/.config/ai-team-sync/inbox-wake.max-per-hour when that file holds one (it reaches every running
+    waiter within one poll), else ATS_INBOX_WAKE_MAX_PER_HOUR, else MAX_PER_HOUR."""
+    try:
+        return int(float((_config_dir() / "inbox-wake.max-per-hour").read_text().strip()))
+    except (OSError, ValueError):
+        return int(_number("ATS_INBOX_WAKE_MAX_PER_HOUR", MAX_PER_HOUR))
 
 
 def open_interactive_session() -> bool:
@@ -281,7 +296,6 @@ def wait(payload: dict, err=None, *, sleep=time.sleep, clock=time.time) -> int:
     mine = take_waiter(session_id)
     poll = max(1.0, _number("ATS_INBOX_WAKE_POLL_S", POLL_S))
     beat = max(poll, _number("ATS_INBOX_WAKE_HEARTBEAT_S", HEARTBEAT_S))
-    limit = int(_number("ATS_INBOX_WAKE_MAX_PER_HOUR", MAX_PER_HOUR))
     deadline = clock() + _number("ATS_INBOX_WAKE_MAX_IDLE_S", MAX_IDLE_S)
     last_beat = 0.0
     import httpx
@@ -302,7 +316,7 @@ def wait(payload: dict, err=None, *, sleep=time.sleep, clock=time.time) -> int:
                     return 0               # the ATS session was completed or its capability is gone
                 continue
             fresh = never_shown(rows)
-            if not fresh or wakes_in_window(session_id, clock()) >= limit:
+            if not fresh or wakes_in_window(session_id, clock()) >= wake_limit():
                 continue                   # nothing new, or the allowance is used: it stays pending
             if not owner_alive(process) or not is_waiter(session_id, mine):
                 return 0

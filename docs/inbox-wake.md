@@ -36,8 +36,13 @@ Immediate off switch that needs no settings edit and takes effect in running ses
 - **One delivery per message.** A message is claimed with an exclusive file per (session, message)
   before it is delivered, and only messages ATS has no surface receipt for qualify. A message that was
   already shown keeps its existing reminders (next prompt, ATS tool replies) until it is acknowledged.
-- **Bounded wakes.** At most `ATS_INBOX_WAKE_MAX_PER_HOUR` idle wakes per session in any hour (default
-  4). A message over the allowance stays pending and is delivered at the next turn end or prompt.
+- **Bounded wakes.** At most 20 idle wakes per session in any hour by default. The bound exists to stop
+  two agents waking each other without end; it is meant never to be met by ordinary coordination (the
+  first value, 4, was used up in eight minutes on 2026-12-22 and held notes for up to an hour). The limit
+  is read on every poll: write a number into `~/.config/ai-team-sync/inbox-wake.max-per-hour` and every
+  running waiter uses it within 20 seconds. A message over the allowance stays pending and is delivered
+  at the next turn end or prompt. To release a session that is being held now, empty
+  `~/.ats_inbox_wake/<ATS session id>/wakes.json` (write `[]`).
 - **One waiter.** Every turn end starts a waiter; the newest retires the older ones, and the prompt
   hook retires it when the operator types.
 - **No orphan.** Claude Code ends the waiter on a normal exit. After a kill the waiter notices that its
@@ -64,7 +69,7 @@ Immediate off switch that needs no settings edit and takes effect in running ses
 | Variable | Default | Meaning |
 |---|---|---|
 | `ATS_INBOX_WAKE` | on | `0` switches both hooks off |
-| `ATS_INBOX_WAKE_MAX_PER_HOUR` | 4 | idle wakes per session per hour |
+| `ATS_INBOX_WAKE_MAX_PER_HOUR` | 20 | idle wakes per session per hour; the file `inbox-wake.max-per-hour` in `~/.config/ai-team-sync/` overrides it and is read live |
 | `ATS_INBOX_WAKE_MAX_IDLE_S` | 14400 | how long a waiter lives after a turn |
 | `ATS_INBOX_WAKE_POLL_S` | 20 | seconds between inbox reads while idle |
 | `ATS_INBOX_WAKE_HEARTBEAT_S` | 240 | seconds between heartbeats while idle |

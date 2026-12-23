@@ -8,7 +8,9 @@
   turn it arrived in, or by one bounded wake-up while the session sits idle, using
   the existing inbox, surface receipts (`claude_stop`, `claude_async_rewake`),
   heartbeat and session identity. Open interactive sessions only; one delivery per
-  message; at most 4 idle wakes per session per hour; exited sessions are never
+  message; at most 20 idle wakes per session per hour (first released as 4, which
+  held notes for up to an hour; the limit is now read on every poll, also from
+  `~/.config/ai-team-sync/inbox-wake.max-per-hour`); exited sessions are never
   resumed and no permission changes. Opt-in:
   `scripts/install-claude-hooks.py --inbox-wake on|off` (a deploy keeps the current
   state). The prompt hook retires the waiter when the operator types and leaves

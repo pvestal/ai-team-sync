@@ -231,6 +231,43 @@ def test_with_the_allowance_used_a_new_message_stays_pending_and_wakes_nobody(se
     assert json.loads(out.getvalue())["decision"] == "block"
 
 
+def test_the_default_allowance_does_not_hold_ordinary_coordination(session, monkeypatch):
+    """2026-12-22, live: four wakes in eight minutes used the old allowance of 4 and a note waited an hour."""
+    monkeypatch.delenv("ATS_INBOX_WAKE_MAX_PER_HOUR", raising=False)
+    monkeypatch.setenv("ATS_INBOX_WAKE_MAX_IDLE_S", "600")
+    assert iw.wake_limit() == 20
+    ats = _use(monkeypatch, FakeATS([_message()]))
+    clock = Clock()
+    for ago in (480, 360, 240, 120):
+        iw.record_wake(SESSION, clock.time() - ago)
+    err = io.StringIO()
+    assert iw.wait({"session_id": "cid"}, err, sleep=clock.sleep, clock=clock.time) == 2
+    assert len(ats.surfaced()) == 1
+
+
+def test_a_changed_limit_reaches_a_waiter_that_is_already_running(session, monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("ATS_INBOX_WAKE_MAX_PER_HOUR", "2")
+    monkeypatch.setenv("ATS_INBOX_WAKE_MAX_IDLE_S", "600")
+    ats = _use(monkeypatch, FakeATS([_message()]))
+    clock = Clock()
+    iw.record_wake(SESSION, clock.time() - 60)
+    iw.record_wake(SESSION, clock.time() - 30)
+    slept = []
+
+    def sleep(seconds):
+        slept.append(seconds)
+        if len(slept) == 3:                      # held for two polls, then the limit is raised
+            folder = tmp_path / "config" / "ai-team-sync"
+            folder.mkdir(parents=True)
+            (folder / "inbox-wake.max-per-hour").write_text("20\n")
+        clock.sleep(seconds)
+    assert iw.wait({"session_id": "cid"}, io.StringIO(), sleep=sleep, clock=clock.time) == 2
+    assert len(slept) == 3 and len(ats.surfaced()) == 1
+    (tmp_path / "config" / "ai-team-sync" / "inbox-wake.max-per-hour").write_text("not a number")
+    assert iw.wake_limit() == 2                  # an unreadable file falls back to the environment
+
+
 def test_a_newer_waiter_or_a_typed_prompt_retires_the_waiter_before_it_claims(session, monkeypatch):
     for how in ("newer_waiter", "prompt"):
         ats = _use(monkeypatch, FakeATS([]))
