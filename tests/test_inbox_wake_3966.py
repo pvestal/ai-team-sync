@@ -360,7 +360,8 @@ def test_the_installer_adds_and_removes_exactly_its_two_stop_entries(tmp_path):
     assert _stop_commands(on) == [h["command"] for h in mine] + [
         "/venv/bin/python -m ai_team_sync.hooks.inbox_wake stop", "/venv/bin/python -m ai_team_sync.hooks.inbox_wake wait"]
     stop, wait = on["hooks"]["Stop"][0]["hooks"][-2:]
-    assert "asyncRewake" not in stop and wait["asyncRewake"] is True and wait["timeout"] > 4 * 3600
+    assert "asyncRewake" not in stop and "async" not in stop
+    assert wait["asyncRewake"] is True and wait["async"] is True and wait["timeout"] > 4 * 3600
     assert on["model"] == "x" and on["permissions"] == {"allow": ["Bash(ls:*)"]} and on["hooks"]["PreCompact"] == kept["hooks"]["PreCompact"]
     before = path.read_text()
     module.install(path, "/venv/bin/python", "on")                          # idempotent

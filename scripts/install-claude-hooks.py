@@ -113,8 +113,10 @@ def _set_inbox_wake(settings: dict[str, Any], python: str, mode: str) -> None:
             groups.append(target)
         target["hooks"] = list(target.get("hooks") or []) + [
             {"type": "command", "command": f"{python} -m {WAKE_MODULE} stop", "timeout": 10},
+            # "async" is implied by "asyncRewake"; it is written out so that a client which does not
+            # know "asyncRewake" still runs the waiter in the background instead of waiting on it.
             {"type": "command", "command": f"{python} -m {WAKE_MODULE} wait",
-             "timeout": WAKE_WAIT_TIMEOUT_S, "asyncRewake": True},
+             "timeout": WAKE_WAIT_TIMEOUT_S, "async": True, "asyncRewake": True},
         ]
     if groups:
         events["Stop"] = groups
