@@ -826,3 +826,83 @@ def test_direct_renderer_cannot_emit_a_named_semantic_only_packet():
 
     with pytest.raises(briefs.TaskContextUnavailable, match="task 4101"):
         briefs.render(packet)
+
+
+# ── a slow advisory lookup never holds the brief (2026-12-23) ──────────────
+
+def _advisory_stubs(monkeypatch, *, recall=0.0, overlaps=0.0, census=0.0, rulings=0.0):
+    import time
+
+    import ai_team_sync.active_work as active_work
+    import ai_team_sync.briefs as briefs
+
+    def after(seconds, value):
+        def lookup(*args, **kwargs):
+            time.sleep(seconds)
+            return value
+        return lookup
+
+    monkeypatch.setattr(briefs, "rerank_by_similarity", lambda objective, items: items)
+    monkeypatch.setattr(briefs, "recall_memories", after(
+        recall, [{"content": "a remembered fact", "id": "m1", "score": 0.5}]))
+    monkeypatch.setattr(briefs, "fetch_task_overlaps", after(
+        overlaps, ([{"id": 4200, "status": "pending", "title": "t"}], None)))
+    monkeypatch.setattr(active_work, "unfinished_branches", after(
+        census, [active_work.BranchWork("fix/4300-x", [4300], 1, "2026-12-01", [])]))
+    monkeypatch.setattr(briefs, "fetch_tower_task_data", after(rulings, (TASK_ENVELOPE, None)))
+    monkeypatch.setattr(briefs, "_ADVISORY_BUDGET_S", 0.6)
+    monkeypatch.setattr(briefs, "_BRANCH_RULINGS_GRACE_S", 0.2)
+    return briefs
+
+
+async def _advisory_brief(briefs, db_session):
+    import time
+    started = time.monotonic()
+    body = await briefs.build_brief(
+        db_session, objective="continue the work", repo_root="/repo", scope=[],
+        resolve_task=False, overlaps=True)
+    return body, time.monotonic() - started
+
+
+@pytest.mark.asyncio
+async def test_recall_and_overlaps_are_asked_together(db_session, monkeypatch):
+    briefs = _advisory_stubs(monkeypatch, recall=0.4, overlaps=0.4)
+    body, _ = await _advisory_brief(briefs, db_session)
+    # One after the other they need 0.8 s and the second would miss the limit.
+    assert body["recall_status"].startswith("ok") and body["overlaps_status"].startswith("ok")
+    assert body["active_branches_status"].startswith("ok")
+    assert body["branch_rulings_unread"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late, status", [
+    ("recall", "recall_status"), ("overlaps", "overlaps_status"),
+    ("census", "active_branches_status")])
+async def test_a_late_part_is_left_out_and_said(db_session, monkeypatch, late, status):
+    from ai_team_sync.hooks.ats_context import _priority_digest
+    briefs = _advisory_stubs(monkeypatch, **{late: 1.6})
+    body, took = await _advisory_brief(briefs, db_session)
+    assert took < 1.4, "the brief must not wait for the late part"
+    assert body[status].endswith("(not ready in time)")
+    assert "UNAVAILABLE" in "\n".join(_priority_digest(body, prompt="continue the work"))
+
+
+@pytest.mark.asyncio
+async def test_rulings_not_read_in_time_are_named_not_read_as_none(db_session, monkeypatch):
+    from ai_team_sync.hooks.ats_context import _unchecked_ruling_tickets
+    briefs = _advisory_stubs(monkeypatch, rulings=1.8)
+    body, took = await _advisory_brief(briefs, db_session)
+    assert took < 1.6
+    assert body["branch_rulings_unread"] == [4300]
+    assert _unchecked_ruling_tickets(body) == [4300]
+    assert "NOT CHECKED (lookup failed or late): #4300" in body["rendered"]
+
+
+def test_the_brief_answers_before_the_prompt_hook_gives_up():
+    import inspect
+    import re
+
+    import ai_team_sync.briefs as briefs
+    from ai_team_sync.hooks import ats_context
+    limit = int(re.search(r"timeout=(\d+)", inspect.getsource(ats_context._brief)).group(1))
+    assert briefs._ADVISORY_BUDGET_S + briefs._BRANCH_RULINGS_GRACE_S < limit - 5

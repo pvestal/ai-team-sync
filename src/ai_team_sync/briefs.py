@@ -633,6 +633,43 @@ def preflight_hint(decisions: list[BriefItem], recall: list[BriefItem]
     return False, None
 
 
+# The parts of a brief that add context without controlling anything (recall and
+# its ordering, overlap candidates, the branch census) share this many seconds.
+# The prompt hook gives up on the whole brief at 25 s, and on 2026-12-23 that
+# blocked the operator's own message twice while only these parts were late. A
+# part that is not ready is left out and its status says so.
+_ADVISORY_BUDGET_S = 14.0
+# Reading the rulings of tickets that branches name may run this much longer.
+_BRANCH_RULINGS_GRACE_S = 4.0
+
+
+class LateLookup(Exception):
+    """An advisory lookup was not ready within the brief's time limit."""
+
+
+async def _by(deadline: float, func: Any, *args: Any, **kwargs: Any) -> Any:
+    """Run a blocking lookup in a thread, waiting no later than `deadline`
+    (event-loop clock). Its own errors pass through unchanged. A late thread
+    cannot be stopped; it ends at its own timeout and its result is dropped."""
+    task = asyncio.ensure_future(asyncio.to_thread(func, *args, **kwargs))
+    left = max(0.0, deadline - asyncio.get_running_loop().time())
+    try:
+        done, _ = await asyncio.wait({task}, timeout=left)
+        if not done:
+            raise LateLookup
+        return task.result()
+    finally:
+        task.cancel()
+
+
+async def _overlaps_by(deadline: float, objective: str, exclude: list[int]
+                       ) -> tuple[list[dict[str, Any]], str | None]:
+    try:
+        return await _by(deadline, fetch_task_overlaps, objective, exclude_ids=exclude)
+    except LateLookup:
+        return [], "Echo Brain overlap lookup unavailable (not ready in time)"
+
+
 async def build_brief(db: AsyncSession, *, objective: str, repo_root: str = "",
                       scope: list[str] | None = None, recall: bool = True,
                       limit: int = 8, caller_session_id: str | None = None,
@@ -652,6 +689,7 @@ async def build_brief(db: AsyncSession, *, objective: str, repo_root: str = "",
     brand-new claims under BLOCKERS NOW. Unresolved (None) keeps every lock, the
     same conservative rule pre-commit-check applies."""
     scope = scope or []
+    deadline = asyncio.get_running_loop().time() + _ADVISORY_BUDGET_S
 
     # A named task is an authority claim, not a recall hint. Resolve and
     # validate it before reading local proposals, locks, or semantic memory so
@@ -764,12 +802,17 @@ async def build_brief(db: AsyncSession, *, objective: str, repo_root: str = "",
         and any(_overlaps(p, scope) for p in _scope_of(s) or [""])
     ]
 
+    # Asked together with the recall below: neither needs the other's answer.
+    overlap_lookup = asyncio.ensure_future(_overlaps_by(
+        deadline, objective, [i for i in [task_id, *(task_ids or [])] if i]
+    )) if overlaps and not ambiguous else None
+
     memories: list[BriefItem] = []
     recall_status = "suppressed (ambiguous Tower task)" if ambiguous else "skipped"
     if recall and not ambiguous:
         try:
-            results = await asyncio.to_thread(
-                recall_memories, objective, 12, task_id=task_id,
+            results = await _by(
+                deadline, recall_memories, objective, 12, task_id=task_id,
                 repo_root=repo_root)
             memories = [
                 BriefItem(classify_memory(r), str(r.get("content") or ""),
@@ -779,6 +822,8 @@ async def build_brief(db: AsyncSession, *, objective: str, repo_root: str = "",
                 for r in results
             ]
             recall_status = f"ok ({len(memories)} candidate(s))"
+        except LateLookup:
+            recall_status = "unavailable (not ready in time)"
         except Exception as exc:  # noqa: BLE001 — never fail the claim
             recall_status = f"unavailable ({type(exc).__name__})"
             logger.info("brief recall unavailable: %s", exc)
@@ -787,8 +832,11 @@ async def build_brief(db: AsyncSession, *, objective: str, repo_root: str = "",
     # without this the top decisions were whatever happened most recently in the
     # repo, which is how a brief becomes noise the worker learns to skip.
     if recall and not ambiguous:
-        ranked = await asyncio.to_thread(
-            rerank_by_similarity, objective, decisions + prior_work + memories)
+        candidates = decisions + prior_work + memories
+        try:
+            ranked = await _by(deadline, rerank_by_similarity, objective, candidates)
+        except LateLookup:
+            ranked = candidates
         order = {id(i): n for n, i in enumerate(ranked)}
         for bucket in (decisions, prior_work, memories):
             bucket.sort(key=lambda i: order.get(id(i), 10_000))
@@ -867,7 +915,7 @@ async def build_brief(db: AsyncSession, *, objective: str, repo_root: str = "",
 
     work = await _existing_work(db, objective=objective, repo_root=repo_root, scope=scope,
                                 task_id=task_id, task_ids=task_ids or [],
-                                overlaps=overlaps and not ambiguous)
+                                overlap_lookup=overlap_lookup, deadline=deadline)
 
     packet = {
         **work,
@@ -913,7 +961,8 @@ async def _live_owners(db: AsyncSession, ticket_ids: list[int]) -> dict[int, dic
 
 async def _existing_work(db: AsyncSession, *, objective: str, repo_root: str,
                          scope: list[str], task_id: int | None, task_ids: list[int],
-                         overlaps: bool) -> dict[str, Any]:
+                         overlap_lookup: asyncio.Future | None,
+                         deadline: float) -> dict[str, Any]:
     """What already exists around this work (#3591): every named ticket,
     advisory overlap candidates, and unfinished branches. Each part degrades
     to a stated status; none of it blocks or selects anything."""
@@ -933,10 +982,8 @@ async def _existing_work(db: AsyncSession, *, objective: str, repo_root: str,
 
     candidates: list[dict[str, Any]] = []
     overlap_status = "not requested"
-    if overlaps:
-        exclude = [i for i in [task_id, *task_ids] if i]
-        candidates, error = await asyncio.to_thread(
-            fetch_task_overlaps, objective, exclude_ids=exclude)
+    if overlap_lookup is not None:
+        candidates, error = await overlap_lookup
         overlap_status = error or f"ok ({len(candidates)} candidate(s))"
 
     tickets = [i for i in [task_id, *task_ids, *(c.get("id") for c in candidates)] if i]
@@ -950,10 +997,12 @@ async def _existing_work(db: AsyncSession, *, objective: str, repo_root: str,
     branch_status = "not requested"
     if repo_root and (scope or tickets):
         try:
-            found = await asyncio.to_thread(
-                unfinished_branches, repo_root, scope=scope, tickets=tickets)
+            found = await _by(
+                deadline, unfinished_branches, repo_root, scope=scope, tickets=tickets)
             branches = [b.as_dict() for b in found]
             branch_status = f"ok ({len(branches)} branch(es))"
+        except LateLookup:
+            branch_status = "unavailable (not ready in time)"
         except Exception as exc:  # noqa: BLE001
             branch_status = f"unavailable ({type(exc).__name__})"
         if branches:
@@ -981,16 +1030,28 @@ async def _existing_work(db: AsyncSession, *, objective: str, repo_root: str,
     wanted = [t for b in branches for t in b["tickets"] if t not in ruling_by_ticket]
     branch_ticket_ids = list(dict.fromkeys(wanted))[:_BRANCH_TICKET_RULINGS_CAP]
     branch_envelopes = await asyncio.gather(
-        *(asyncio.to_thread(fetch_tower_task_data, tid) for tid in branch_ticket_ids))
-    for tid, (env, error) in zip(branch_ticket_ids, branch_envelopes):
-        ruling_by_ticket[tid] = current_rulings(env) if env and not error else []
+        *(_by(deadline + _BRANCH_RULINGS_GRACE_S, fetch_tower_task_data, tid)
+          for tid in branch_ticket_ids), return_exceptions=True)
+    rulings_unread: list[int] = []  # said in the brief: unread is not "no ruling"
+    for tid, answer in zip(branch_ticket_ids, branch_envelopes):
+        if isinstance(answer, LateLookup):
+            rulings_unread.append(tid)
+            continue
+        if isinstance(answer, BaseException):
+            raise answer
+        env, error = answer
+        if error or not env:
+            rulings_unread.append(tid)
+            continue
+        ruling_by_ticket[tid] = current_rulings(env)
     for b in branches:
         b["ticket_rulings"] = {t: ruling_by_ticket[t] for t in b["tickets"]
                                if ruling_by_ticket.get(t)}
 
     return {"named_tasks": named,
             "overlaps": candidates, "overlaps_status": overlap_status,
-            "active_branches": branches, "active_branches_status": branch_status}
+            "active_branches": branches, "active_branches_status": branch_status,
+            "branch_rulings_unread": rulings_unread}
 
 
 def _render_existing_work(packet: dict[str, Any]) -> list[str]:
@@ -1055,6 +1116,9 @@ def _render_existing_work(packet: dict[str, Any]) -> list[str]:
         lines += ["", "UNFINISHED BRANCHES ON THIS WORK — informational; touching the same "
                       "file never blocks anything",
                   f"  census: {status}"]
+        if packet.get("branch_rulings_unread"):
+            lines.append("  rulings NOT CHECKED (lookup failed or late): " + ", ".join(
+                f"#{t}" for t in packet["branch_rulings_unread"]))
         for b in packet.get("active_branches") or []:
             tickets = ", ".join(f"#{t}" for t in b["tickets"]) or "NO TICKET"
             conflict = {"merges_cleanly": "merges cleanly into the default branch",

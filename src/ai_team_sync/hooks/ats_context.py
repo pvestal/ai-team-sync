@@ -541,8 +541,9 @@ def _rulings_of(packet: dict) -> list[dict]:
 
 def _unchecked_ruling_tickets(packet: dict) -> list[int]:
     """Tickets whose rulings the brief never looked up, so "no ruling shown" is
-    not "no ruling": named tickets it could not fetch, and branch tickets past
-    the server's lookup cap (same selection as briefs._existing_work)."""
+    not "no ruling": named tickets it could not fetch, branch tickets it could
+    not read in time, and branch tickets past the server's lookup cap (same
+    selection as briefs._existing_work)."""
     from ai_team_sync.briefs import _BRANCH_TICKET_RULINGS_CAP
 
     named = packet.get("named_tasks") or []
@@ -551,7 +552,9 @@ def _unchecked_ruling_tickets(packet: dict) -> list[int]:
     wanted = [int(t) for b in packet.get("active_branches") or []
               for t in b.get("tickets") or [] if int(t) not in known]
     past_cap = list(dict.fromkeys(wanted))[_BRANCH_TICKET_RULINGS_CAP:]
-    return list(dict.fromkeys([int(c["id"]) for c in named if c.get("error")] + past_cap))
+    return list(dict.fromkeys([int(c["id"]) for c in named if c.get("error")]
+                              + [int(t) for t in packet.get("branch_rulings_unread") or []]
+                              + past_cap))
 
 
 def _rulings_call(ticket: Any) -> str:
@@ -667,6 +670,10 @@ def _priority_digest(packet: dict, repo_root: str = "", *, prompt: str = "") -> 
 
     # #3591: what prior work said, as text with its citation -- the full brief
     # below is cut at the budget, so recall placed only there never arrived.
+    recall_status = str(packet.get("recall_status") or "")
+    if recall_status.startswith("unavailable"):
+        add(5, "recall_status", f"  recall of prior work UNAVAILABLE ({_one_line(recall_status, 140)}) — "
+            "this is NOT 'nothing recorded'")
     for item in (packet.get("recall") or [])[:_RECALL_SHOWN]:
         add(8, "recall", f"    [{item.get('provenance')}] {_one_line(item.get('text'), 240)}\n"
             f"      ↳ {_one_line(item.get('citation'), 160)}", ("recall", None))
@@ -687,7 +694,7 @@ def _priority_digest(packet: dict, repo_root: str = "", *, prompt: str = "") -> 
                    "with how to retrieve it:",
     }
     order = ["rulings", "unchecked", "references", "named", "ticket", "branch_status", "branches",
-             "overlap_status", "overlaps", "recall", "omitted"]
+             "overlap_status", "overlaps", "recall_status", "recall", "omitted"]
     retrieve = ["  retrieve (verified tools; each takes ONE ticket):",
                 f"    a ticket's record: {_GET_TICKET}  [Echo Brain MCP]",
                 f"    a ticket's current operator rulings: {_GET_RULINGS}  "

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -28,6 +29,9 @@ from ai_team_sync.scope_paths import patterns_overlap
 
 GIT_TIMEOUT_S = 10
 MAX_BRANCHES_REPORTED = 12
+# Read-only git calls at a time. A repository here has about 450 unmerged
+# branches, and one after another they alone took 12 s of a prompt's 25 s.
+_CENSUS_WORKERS = 4
 
 _TICKET_IN_NAME = re.compile(r"(?:^|[/_-])(\d{3,5})(?=[-_/]|$)")
 _TICKET_IN_SUBJECT = re.compile(r"#(\d{3,5})\b")
@@ -126,25 +130,30 @@ def unfinished_branches(repo_root: str, *, scope: list[str] | None = None,
     heads = _git(repo_root, "for-each-ref", f"--no-merged={base}",
                  "--format=%(refname:short)", "refs/heads")
     worktrees = _worktrees(repo_root)
-    found: list[BranchWork] = []
-    for branch in heads.stdout.split():
-        changed = _git(repo_root, "diff", "--name-only", f"{base}...{branch}").stdout.split()
-        in_scope = _in_scope(changed, scope) if scope else []
+
+    def inspect(branch: str) -> BranchWork | None:
+        # The changed files matter only against a scope; a prompt names none.
+        in_scope = _in_scope(_git(
+            repo_root, "diff", "--name-only", f"{base}...{branch}").stdout.split(),
+            scope) if scope else []
         subjects = _git(repo_root, "log", "--format=%s", "-n", "20",
                         f"{base}..{branch}").stdout.splitlines()
         ids = _tickets(branch, subjects)
         if not in_scope and not (wanted & set(ids)):
-            continue
+            return None
         cherry = _git(repo_root, "cherry", base, branch)
         unique = [ln.split()[1] for ln in cherry.stdout.splitlines() if ln.startswith("+ ")]
         if not unique:
-            continue  # every patch already landed on the default branch (e.g. squash)
+            return None  # every patch already landed on the default branch (e.g. squash)
         path, session = worktrees.get(branch, ("", ""))
         conflict, conflict_files = _conflict(repo_root, base, branch)
-        found.append(BranchWork(
+        return BranchWork(
             branch=branch, tickets=ids, unique_commits=len(unique),
             last_commit=_git(repo_root, "log", "-1", "--format=%cs", branch).stdout.strip(),
             files_in_scope=in_scope[:10], worktree=path, worktree_session=session,
-            conflict=conflict, conflict_files=conflict_files[:10]))
+            conflict=conflict, conflict_files=conflict_files[:10])
+
+    with ThreadPoolExecutor(max_workers=_CENSUS_WORKERS) as pool:
+        found = [b for b in pool.map(inspect, heads.stdout.split()) if b is not None]
     found.sort(key=lambda b: (b.last_commit, b.branch), reverse=True)
     return found[:limit]

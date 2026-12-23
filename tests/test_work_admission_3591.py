@@ -861,3 +861,16 @@ async def test_mcp_and_api_judge_one_admission_contract(
         assert bool(verdict["invalid"]) is invalid_exp, (path, verdict)
         assert verdict["claim_input"] == input_exp, (path, verdict)
         assert not verdict["refused"]
+
+
+def test_census_by_ticket_reads_no_file_lists_and_keeps_every_match(tmp_path, monkeypatch):
+    import ai_team_sync.active_work as active_work
+    root = _repo(tmp_path / "r")
+    for n in range(9):  # more than the workers, so results are gathered across them
+        _branch(root, f"fix/41{n:02d}-x", "src/a.py", f"{n}\n", f"fix {n}")
+    calls = []
+    real = active_work._git
+    monkeypatch.setattr(active_work, "_git", lambda r, *a: calls.append(a[0]) or real(r, *a))
+    found = unfinished_branches(root, tickets=list(range(4100, 4109)))
+    assert [b.branch for b in found] == [f"fix/41{n:02d}-x" for n in reversed(range(9))]
+    assert "diff" not in calls  # nothing to compare the files with
