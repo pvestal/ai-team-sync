@@ -3,7 +3,7 @@
 What is held here: one delivery per message whatever races, no delivery of a message ATS already
 recorded as shown, a bounded number of idle wakes, one waiter per session, no claim once the owning
 Claude Code process is gone, nothing at all for headless or delegated runs, and an installer switch
-that adds and removes exactly its own two Stop entries."""
+that adds and removes exactly its own entries."""
 from __future__ import annotations
 
 import importlib.util
@@ -385,7 +385,7 @@ def _stop_commands(settings: dict) -> list[str]:
     return [hook["command"] for group in settings["hooks"].get("Stop", []) for hook in group["hooks"]]
 
 
-def test_the_installer_adds_and_removes_exactly_its_two_stop_entries(tmp_path):
+def test_the_installer_adds_and_removes_exactly_its_own_entries(tmp_path):
     module = _installer()
     path = tmp_path / "settings.json"
     mine = [{"type": "command", "command": "python3 echo-ambient.py --mode session-end", "timeout": 10},
@@ -403,6 +403,8 @@ def test_the_installer_adds_and_removes_exactly_its_two_stop_entries(tmp_path):
     stop, wait = on["hooks"]["Stop"][0]["hooks"][-2:]
     assert "asyncRewake" not in stop and "async" not in stop
     assert wait["asyncRewake"] is True and wait["async"] is True and wait["timeout"] > 4 * 3600
+    start = on["hooks"]["SessionStart"][-1]["hooks"][-1]
+    assert start == wait and str(on["hooks"]["SessionStart"]).count("inbox_wake") == 1
     assert on["model"] == "x" and on["permissions"] == {"allow": ["Bash(ls:*)"]} and on["hooks"]["PreCompact"] == kept["hooks"]["PreCompact"]
     before = path.read_text()
     module.install(path, "/venv/bin/python", "on")                          # idempotent
@@ -423,3 +425,60 @@ def test_the_installer_switch_works_where_there_was_no_stop_hook(tmp_path):
     assert "Stop" not in json.loads(path.read_text())["hooks"]
     with pytest.raises(ValueError):
         module.install(path, "/venv/bin/python", "sometimes")
+
+
+# ── a session that is just opening ───────────────────────────────────────────────────────────────
+def _start(source="startup"):
+    return {"hook_event_name": "SessionStart", "source": source, "session_id": "cid"}
+
+
+def test_a_new_session_is_woken_before_its_first_turn_once_its_registration_lands(session, monkeypatch):
+    ats = _use(monkeypatch, FakeATS([_message()]))
+    answers = [None, None, None, (SESSION, "capability", "cid")]
+    monkeypatch.setattr(iw, "_identity", lambda payload: answers.pop(0) if len(answers) > 1 else answers[0])
+    clock, err = Clock(), io.StringIO()
+    assert iw.wait(_start(), err, sleep=clock.sleep, clock=clock.time) == 2
+    assert "please look at the wake-up test" in err.getvalue()
+    assert [channel for _id, channel in ats.surfaced()] == [iw.WAKE_CHANNEL]
+
+
+def test_a_session_that_never_registers_ends_the_opening_waiter_quietly(session, monkeypatch):
+    ats = _use(monkeypatch, FakeATS([_message()]))
+    monkeypatch.setattr(iw, "_identity", lambda payload: None)
+    clock = Clock()
+    assert iw.wait(_start(), io.StringIO(), sleep=clock.sleep, clock=clock.time) == 0
+    assert ats.calls == [] and clock.sleeps <= iw.START_IDENTITY_S + 1
+
+
+def test_a_compaction_starts_no_waiter_because_a_turn_may_be_running(session, monkeypatch):
+    ats = _use(monkeypatch, FakeATS([_message()]))
+    clock = Clock()
+    assert iw.wait(_start("compact"), io.StringIO(), sleep=clock.sleep, clock=clock.time) == 0
+    assert ats.calls == [] and clock.sleeps == 0
+
+
+def test_a_prompt_typed_while_the_session_registers_keeps_the_opening_waiter_away(session, monkeypatch):
+    ats = _use(monkeypatch, FakeATS([_message()]))
+    seen = {"n": 0}
+
+    def identity(payload):
+        seen["n"] += 1
+        if seen["n"] < 3:
+            return None
+        if seen["n"] == 3:
+            iw.retire_waiter(SESSION)      # his prompt arrived first
+        return (SESSION, "capability", "cid")
+    monkeypatch.setattr(iw, "_identity", identity)
+    clock = Clock()
+    assert iw.wait(_start(), io.StringIO(), sleep=clock.sleep, clock=clock.time) == 0
+    assert ats.calls == []
+
+
+def test_a_resumed_session_listens_again_despite_its_old_waiter_file(session, monkeypatch):
+    import os
+    _use(monkeypatch, FakeATS([_message()]))
+    iw.retire_waiter(SESSION)
+    old = iw.state_dir(SESSION) / "waiter"
+    os.utime(old, (1, 1))
+    clock = Clock()
+    assert iw.wait(_start("resume"), io.StringIO(), sleep=clock.sleep, clock=clock.time) == 2

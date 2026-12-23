@@ -10,15 +10,16 @@ acting: at the operator's next prompt, in the reply of an ATS tool call, or on a
 |---|---|---|
 | The turn ends and a never-shown message is pending | the `Stop` hook answers `decision: block` with the note; the session takes one more turn | `claude_stop` |
 | The session is idle and a message arrives | a background `Stop` hook (`asyncRewake`) exits 2 with the note; Claude Code starts one turn | `claude_async_rewake` |
+| A session has just been opened (startup, resume, clear) and a message arrives before he types | the same background hook, registered under `SessionStart`; it waits up to 30 s for the session to be registered in ATS | `claude_async_rewake` |
 
 It uses the existing inbox, surface receipts, heartbeat and session identity. There is no server change.
 
 ## Switching it on and off
 
 ```bash
-# on: adds two entries under Stop in ~/.claude/settings.json; every other setting is left as it is
+# on: adds two entries under Stop and one under SessionStart in ~/.claude/settings.json; every other setting is left as it is
 python3 scripts/install-claude-hooks.py --python ~/.local/share/pipx/venvs/ai-team-sync/bin/python --inbox-wake on
-# off: removes exactly those two entries
+# off: removes exactly those entries
 python3 scripts/install-claude-hooks.py --python ~/.local/share/pipx/venvs/ai-team-sync/bin/python --inbox-wake off
 ```
 

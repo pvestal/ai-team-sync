@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Stop hooks: deliver ATS messages to an OPEN Claude Code session without the operator typing (#3966).
+"""Stop and SessionStart hooks: deliver ATS messages to an OPEN Claude Code session without the operator typing (#3966).
 
 Until this module a Claude Code session saw its ATS inbox only when it was already acting: at the
 operator's next prompt (hooks/override_inbox), in the reply of an ATS tool call, or on an explicit
 message_inbox call. Measured 2026-12-22: of 263 notes from the ChatGPT connector, 128 waited 1 to 10
 minutes and 23 were never shown; a note sent to an idle session was delivered when he typed.
 
-Two entries under ``Stop`` in ~/.claude/settings.json (scripts/install-claude-hooks.py --inbox-wake on):
+Three entries in ~/.claude/settings.json (scripts/install-claude-hooks.py --inbox-wake on): the two below
+under ``Stop``, and the waiter once more under ``SessionStart``. Without that third one a newly opened session
+had no waiter until its first turn ended, so a note sent before he typed reached nobody (seen 2026-12-23).
 
   inbox_wake stop    Turn end. A message that has never been shown is delivered now: the hook answers
                      {"decision": "block", "reason": <the inbox note>} and the session takes one more
@@ -32,7 +34,8 @@ Rules, each verified in isolation before release (ATS decisions of 2026-12-22 on
                          ordinary coordination never meets it. The limit is read again on every
                          poll, so a change reaches a waiter that is already running. A message over
                          the allowance stays pending and is delivered at the next turn end or prompt.
-  one waiter             every Stop starts a waiter; the newest retires the older ones, and the prompt
+  one waiter             every Stop and every session start (startup, resume, clear; not a compaction,
+                         which happens inside a turn) starts a waiter; the newest retires the older ones, and the prompt
                          hook retires it when the operator types.
   no orphan              Claude Code ends the waiter on a normal exit. After a kill it would live on,
                          so it checks its owning process before every poll and never claims without it.
@@ -59,6 +62,9 @@ HEARTBEAT_S = 240.0
 MAX_IDLE_S = 4 * 3600.0
 MAX_PER_HOUR = 20
 WINDOW_S = 3600.0
+# SessionStart hooks run in parallel, so the ATS session may be registered after the waiter starts.
+START_SOURCES = ("startup", "resume", "clear")
+START_IDENTITY_S = 30.0
 INTERACTIVE_ENTRYPOINTS = ("cli",)
 STOP_CHANNEL = "claude_stop"
 WAKE_CHANNEL = "claude_async_rewake"
@@ -237,6 +243,25 @@ def _identity(payload: dict) -> tuple[str, str, str] | None:
     return (session_id, token, cid) if token else None
 
 
+def _identity_at_start(payload: dict, sleep, clock) -> tuple[str, str, str] | None:
+    """The identity of a session that is just opening: wait for its registration, for a bounded time.
+    None when it never comes, or when a prompt or another waiter came first and owns the session."""
+    began = time.time() - 0.05               # file times lag the clock by a few milliseconds
+    deadline = clock() + START_IDENTITY_S
+    while True:
+        who = _identity(payload)
+        if who is not None:
+            try:
+                if (state_dir(who[0]) / "waiter").stat().st_mtime >= began:
+                    return None
+            except OSError:
+                pass                       # nobody has waited in this session yet
+            return who
+        if clock() >= deadline:
+            return None
+        sleep(1.0)
+
+
 def _server() -> str:
     return os.environ.get("ATS_SERVER_URL", "http://localhost:8400")
 
@@ -288,7 +313,12 @@ def wait(payload: dict, err=None, *, sleep=time.sleep, clock=time.time) -> int:
     err = err or sys.stderr
     if disabled() or not open_interactive_session():
         return 0
-    who = _identity(payload)
+    if payload.get("hook_event_name") == "SessionStart":
+        if payload.get("source") not in START_SOURCES:
+            return 0
+        who = _identity_at_start(payload, sleep, clock)
+    else:
+        who = _identity(payload)
     process = owner()
     if who is None or process is None:
         return 0

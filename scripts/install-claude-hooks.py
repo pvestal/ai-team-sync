@@ -98,30 +98,31 @@ def _install_matched(
 
 
 def _set_inbox_wake(settings: dict[str, Any], python: str, mode: str) -> None:
-    """Add ("on") or remove ("off") the two Stop entries of hooks/inbox_wake; "keep" changes nothing.
-    Every other Stop hook stays where it is, in its order. Idempotent."""
+    """Add ("on") or remove ("off") the entries of hooks/inbox_wake: turn end and waiter under Stop, and the
+    waiter under SessionStart, so a newly opened session listens before its first turn. "keep" changes nothing.
+    Every other hook stays where it is, in its order. Idempotent."""
     if mode not in INBOX_WAKE_MODES:
         raise ValueError(f"inbox wake mode must be one of {INBOX_WAKE_MODES}")
     if mode == "keep":
         return
     events = settings.setdefault("hooks", {})
-    groups = _without_modules(list(events.get("Stop") or []), {WAKE_MODULE})
-    if mode == "on":
-        target = next((group for group in groups if not group.get("matcher")), None)
-        if target is None:
-            target = {"hooks": []}
-            groups.append(target)
-        target["hooks"] = list(target.get("hooks") or []) + [
-            {"type": "command", "command": f"{python} -m {WAKE_MODULE} stop", "timeout": 10},
-            # "async" is implied by "asyncRewake"; it is written out so that a client which does not
-            # know "asyncRewake" still runs the waiter in the background instead of waiting on it.
-            {"type": "command", "command": f"{python} -m {WAKE_MODULE} wait",
-             "timeout": WAKE_WAIT_TIMEOUT_S, "async": True, "asyncRewake": True},
-        ]
-    if groups:
-        events["Stop"] = groups
-    else:
-        events.pop("Stop", None)
+    # "async" is implied by "asyncRewake"; it is written out so that a client which does not
+    # know "asyncRewake" still runs the waiter in the background instead of waiting on it.
+    waiter = {"type": "command", "command": f"{python} -m {WAKE_MODULE} wait",
+              "timeout": WAKE_WAIT_TIMEOUT_S, "async": True, "asyncRewake": True}
+    turn_end = {"type": "command", "command": f"{python} -m {WAKE_MODULE} stop", "timeout": 10}
+    for event, entries in (("Stop", [turn_end, waiter]), ("SessionStart", [dict(waiter)])):
+        groups = _without_modules(list(events.get(event) or []), {WAKE_MODULE})
+        if mode == "on":
+            target = next((group for group in groups if not group.get("matcher")), None)
+            if target is None:
+                target = {"hooks": []}
+                groups.append(target)
+            target["hooks"] = list(target.get("hooks") or []) + entries
+        if groups:
+            events[event] = groups
+        else:
+            events.pop(event, None)
 
 
 def install(settings_path: Path, python: str, inbox_wake: str = "keep") -> None:
@@ -272,7 +273,7 @@ def main() -> None:
     parser.add_argument("--settings", type=Path, default=Path.home() / ".claude" / "settings.json")
     parser.add_argument("--python", required=True)
     parser.add_argument("--inbox-wake", choices=INBOX_WAKE_MODES, default="keep",
-                        help="#3966: on = add the turn-end and idle wake-up Stop hooks, off = remove them, "
+                        help="#3966: on = add the turn-end and idle wake-up hooks (Stop, SessionStart), off = remove them, "
                              "keep (default) = leave them as they are")
     args = parser.parse_args()
     install(args.settings, args.python, args.inbox_wake)
