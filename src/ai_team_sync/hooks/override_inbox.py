@@ -53,10 +53,6 @@ def _resolve_session_id(cid: str = "") -> str | None:
         return None
 
 
-# Same window the MCP reply nudge uses (mcp/server._incoming_message_nudge).
-RECENTLY_SURFACED_S = 30
-
-
 def format_inbox(requests: list, session_id: str) -> str | None:
     """Render incoming pending override requests (this session as OWNER) into a
     one-block context note, or None if there are none. Pure — unit-testable."""
@@ -144,12 +140,8 @@ def main() -> None:
                 # prompts, not to every wake.
                 pass
             elif token:
-                # #3966: a message the turn-end or wake-up hook delivered seconds ago is not printed
-                # again by this prompt (UserPromptSubmit also fires on a wake turn). It is still
-                # repeated at later prompts until it is acknowledged, as before.
                 response = client.get(
                     f"{server}/api/sessions/{session_id}/messages",
-                    params={"exclude_surfaced_within_seconds": RECENTLY_SURFACED_S},
                     headers={"X-ATS-Approval-Token": token})
                 if response.status_code == 200:
                     messages = response.json()

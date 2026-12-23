@@ -49,6 +49,16 @@ Immediate off switch that needs no settings edit and takes effect in running ses
 - **No new authority.** A woken session has the permissions it had. It stops at a permission prompt as
   before. The note names its sender and says it is not from the operator.
 
+## Where it does not reach (verified 2026-12-22, Claude Code 2.1.356)
+
+- A session waiting at a **permission prompt** or interrupted with Escape has no waiter until its next
+  turn ends: a note sent meanwhile stays pending and no model call is made.
+- A session idle for longer than the waiter's lifetime, an exited session and a killed session are not
+  woken. Their notes stay pending, or are refused once ATS has reaped the session, as before.
+- On a turn the wake started, the prompt hook does not repeat older unacknowledged messages; those
+  reminders stay with the operator's own prompts ("one copy per prompt until acknowledged").
+- If the hook timeout ends the waiter, nothing is shown and no turn starts.
+
 ## Settings read from the environment
 
 | Variable | Default | Meaning |

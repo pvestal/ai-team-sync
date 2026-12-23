@@ -11,8 +11,9 @@
   message; at most 4 idle wakes per session per hour; exited sessions are never
   resumed and no permission changes. Opt-in:
   `scripts/install-claude-hooks.py --inbox-wake on|off` (a deploy keeps the current
-  state). The prompt hook no longer reprints a message surfaced in the last 30
-  seconds. See [docs/inbox-wake.md](docs/inbox-wake.md).
+  state). The prompt hook retires the waiter when the operator types and leaves
+  the inbox alone on a turn the wake itself started; "one copy per prompt until
+  acknowledged" is unchanged. See [docs/inbox-wake.md](docs/inbox-wake.md).
 - **Restart safety gate (#3580).** `ats safe-restart <unit>` takes a lease (one
   active lease per unit, enforced by the database), asks the service to drain,
   waits until its in-flight, active-job and GPU-queue probes are clear, renews the

@@ -295,10 +295,13 @@ def test_the_owner_is_the_claude_code_process_and_a_reused_pid_is_not_it(monkeyp
 
 # ── the prompt hook ──────────────────────────────────────────────────────────────────────────────
 
-def test_the_prompt_hook_skips_a_just_delivered_message_and_retires_the_waiter(session, monkeypatch, capsys):
+def test_a_typed_prompt_retires_the_waiter_and_still_shows_every_unacknowledged_message(session, monkeypatch, capsys):
+    """The existing rule stands: one copy per prompt until the message is acknowledged (#2907), including a
+    message the turn-end hook delivered a moment ago."""
     from ai_team_sync import session_pointer as sp
     from ai_team_sync.hooks import override_inbox as oi
-    ats = _use(monkeypatch, FakeATS([]))
+    just_delivered = _message(surface_count=1, first_surfaced_at="a second ago")
+    ats = _use(monkeypatch, FakeATS([just_delivered]))
     monkeypatch.setattr(oi, "_resolve_session_id", lambda cid="": SESSION)
     monkeypatch.setattr(sp, "load_approval_token", lambda session_id, cid=None, **kw: "capability")
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"session_id": "cid", "prompt": "hello"})))
@@ -307,7 +310,8 @@ def test_the_prompt_hook_skips_a_just_delivered_message_and_retires_the_waiter(s
         oi.main()
     assert done.value.code == 0
     asked = [c for c in ats.calls if c[0] == "GET" and c[1].endswith("/messages")]
-    assert asked and asked[0][2] == {"exclude_surfaced_within_seconds": oi.RECENTLY_SURFACED_S}
+    assert asked and asked[0][2] is None                                   # the whole pending inbox, as before
+    assert just_delivered["id"] in capsys.readouterr().out
     assert not iw.is_waiter(SESSION, mine)
 
 
