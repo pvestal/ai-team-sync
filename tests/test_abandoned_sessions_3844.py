@@ -393,6 +393,31 @@ async def test_a_pause_from_before_the_upgrade_starts_its_clock_at_the_upgrade(
 
 
 
+async def test_a_session_paused_before_the_upgrade_can_be_released(client, db_session, echo):
+    """2026-12-23: his Release on #3519 was refused twice as "changed while being released". SQLite's CURRENT_TIMESTAMP
+    has no fraction; the guarded write compares the text SQLAlchemy writes, which has one, so it never matched."""
+    from sqlalchemy import text
+    from ai_team_sync.database import PAUSED_AT_BACKFILL_SQL, PAUSED_AT_FORMAT_SQL
+    sid, _ = await _paused_owner(client, db_session, 5)
+    later, _ = await _new(client, "claude-code:other", role="reviewer")
+    await db_session.execute(text("UPDATE sessions SET paused_at = NULL WHERE id = :i"), {"i": sid})
+    await db_session.execute(text(PAUSED_AT_BACKFILL_SQL))
+    await db_session.execute(text("UPDATE sessions SET paused_at = datetime(paused_at, '-20 days') WHERE id = :i"), {"i": sid})
+    await db_session.commit()
+    requester, req_tok = await _new(client, "claude-code:asker", role="reviewer")
+    echo.ruling = _ruling(sid)
+    stuck = await _release(client, sid, requester["id"], req_tok)
+    assert stuck.status_code == 409 and "session_status_changed" in stuck.text      # what he met
+    before = (await _row(db_session, sid)).paused_at
+    for _ in range(2):                                                              # every start; the second changes nothing
+        await db_session.execute(text(PAUSED_AT_FORMAT_SQL))
+        await db_session.commit()
+    assert (await _row(db_session, sid)).paused_at == before                        # same moment, other text
+    assert (await _row(db_session, later["id"])).paused_at is None
+    done = await _release(client, sid, requester["id"], req_tok)
+    assert done.status_code == 200, done.text
+
+
 # ---- confirmation 459fc9f4: B1, B2 (fixed without a further round, operator cap) ----
 
 async def test_a_ticket_assigned_after_the_first_check_is_checked_again(client, db_session, monkeypatch):

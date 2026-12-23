@@ -147,6 +147,9 @@ async_session = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit
 # #3844: see init_db.
 PAUSED_AT_BACKFILL_SQL = ("UPDATE sessions SET paused_at = CURRENT_TIMESTAMP "
                           "WHERE status = 'paused' AND paused_at IS NULL")
+# SQLite's CURRENT_TIMESTAMP writes 'YYYY-MM-DD HH:MM:SS'; SQLAlchemy writes and compares the same time with
+# '.000000'. A backfilled row therefore never equalled itself in the guarded release (2026-12-23, #3519).
+PAUSED_AT_FORMAT_SQL = "UPDATE sessions SET paused_at = paused_at || '.000000' WHERE length(paused_at) = 19"
 
 
 async def get_db():
@@ -172,6 +175,8 @@ async def init_db():
         # starts at the upgrade instead of reading its older activity. Only NULL
         # rows of currently paused sessions; every later pause records its time.
         await conn.execute(text(PAUSED_AT_BACKFILL_SQL))
+        if conn.dialect.name == "sqlite":
+            await conn.execute(text(PAUSED_AT_FORMAT_SQL))
         # Classify historical rows only once. A direct send could not predate
         # its recipient session; a deferred ticket claim always does. If the
         # recipient row is gone, keep the row as legacy instead of guessing.
