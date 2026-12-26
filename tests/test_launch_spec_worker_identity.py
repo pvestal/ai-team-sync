@@ -264,11 +264,11 @@ def test_spec_for_unknown_worker_raises_rather_than_defaulting():
 
 CHILD_ENV = {
     "ATS_SESSION_ID": "b328ec1d-0665-43c5-8a22-1141d037c512",
-    "ATS_STATE_DIR": "/home/patrick/.local/share/ai-team-sync/delegations/b52134",
+    "ATS_STATE_DIR": "/home/user/.local/share/ai-team-sync/delegations/b52134",
     "ATS_AGENT": "codex:delegate",
     "ATS_DELEGATION": "b5213432-0bf2-45d2-b2be-b15ea2c0a882",
     "PATH": "/usr/bin",          # must NOT be forwarded
-    "HOME": "/home/patrick",     # must NOT be forwarded
+    "HOME": "/home/user",     # must NOT be forwarded
 }
 
 

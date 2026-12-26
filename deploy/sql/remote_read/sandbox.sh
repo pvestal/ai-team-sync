@@ -38,7 +38,7 @@ dump_tables() {  # db table...
   for t in "$@"; do args+=(-t "public.$t"); done
   # schema only, no owners/grants; triggers/defaults whose functions are not
   # dumped fail harmlessly below -- the tables (what the views read) load.
-  pg_dump -h "$SRC_HOST" -U "${SRC_USER:-patrick}" -d "$db" -s --no-owner --no-privileges "${args[@]}"
+  pg_dump -h "$SRC_HOST" -U "${SRC_USER:-$USER}" -d "$db" -s --no-owner --no-privileges "${args[@]}"
 }
 
 "${SB[@]}" -d postgres -c "CREATE DATABASE echo_brain" -c "CREATE DATABASE anime_production"

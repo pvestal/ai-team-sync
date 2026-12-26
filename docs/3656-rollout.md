@@ -27,7 +27,7 @@ and raises that handler's subprocess timeout by `--review-timeout`.
 ## Procedure (inside the W11/W12 window)
 
 ```bash
-cd /home/patrick/code/ai-team-sync
+cd ~/code/ai-team-sync
 git status --short --untracked-files=no        # must be empty
 PREV=$(git rev-parse --short HEAD)             # expect 05cd2e2 or later
 curl -s 'http://127.0.0.1:8400/api/restarts/leases?active=true'   # must be []

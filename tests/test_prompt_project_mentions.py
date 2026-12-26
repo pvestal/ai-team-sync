@@ -48,14 +48,14 @@ Do not change anime-studio, enable `[restart_gate]`, restart governed rendering 
 
 Report the exact deployed commit, migration state, verification results, remaining bypasses and any rollback actions.
 
-**Stage 2 remains NOT AUTHORIZED for production.** Keep feeder, autodispatch and orchestrator disabled. Keep #3576 on HOLD and the 15 Fae Wilds beats out of GPU dispatch.
+**Stage 2 remains NOT AUTHORIZED for production.** Keep feeder, autodispatch and orchestrator disabled. Keep #3576 on HOLD and the 15 held beats out of GPU dispatch.
 </pasted_content id="d25d">"""
 
 HOOK_ERROR_PASTE = (
     "why did this happen:\n"
     "ATS-FIRST context resolution failed for governed work: ATS session "
     "1351ef46-576a-401a-bcdf-43512b4de49e is already anchored to "
-    "/home/patrick/code/ai-team-sync; start a new session before switching "
+    "/home/user/code/ai-team-sync; start a new session before switching "
     "governed project to /opt/anime-studio. The prompt was blocked before the "
     "worker could substitute Echo/Git/DB for ATS coordination context."
 )
@@ -91,7 +91,7 @@ INCIDENTAL = {
     "hook_error_paste": HOOK_ERROR_PASTE,
     "conditional_recommendation": "I would finally build the Anime Studio adapter.",
     "ahead_of": "Move the dirty-tree problem ahead of any further anime-studio work.",
-    "lookalike_path": "Commit 86f4196c in /home/patrick/Documents/anime-studio-authz.",
+    "lookalike_path": "Commit 86f4196c in /home/user/Documents/anime-studio-authz.",
     # Codex CLASS 2 r1 (decision 3b6f0c78) reproductions and their classes.
     "colon_negation": "Never do this: restart anime-studio.",
     "negated_list_continuation": "Do not change ATS, restart anime-studio, or touch Echo Brain.",
@@ -176,7 +176,7 @@ def test_generic_versus_governed_is_unchanged(name):
     cannot answer it proceeds, exactly as it did when it got no ATS call."""
     from ai_team_sync.context_resolution import resolve_request_target
 
-    for cwd in ("/home/patrick/Documents", ANIME_ROOT):
+    for cwd in ("/home/user/Documents", ANIME_ROOT):
         new = resolve_request_target(MENTIONS[name], cwd=cwd, governed_roots=ROOTS,
                                      context_roots=[])
         fail_closed = new is not None and not new.best_effort

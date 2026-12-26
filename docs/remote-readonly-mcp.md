@@ -59,8 +59,8 @@ authorization server (`src/ai_team_sync/mcp/remote_oauth.py`), on only when
 `~/.config/ai-team-sync/oauth-clients.json` (0600) lists a client:
 
 - Discovery: `/.well-known/oauth-protected-resource` (and `/mcp` suffix),
-  `/.well-known/oauth-authorization-server`. Issuer `https://tower.tail5aaf78.ts.net`,
-  resource `https://tower.tail5aaf78.ts.net/mcp`, scope `tower.read`.
+  `/.well-known/oauth-authorization-server`. Issuer `https://your-host.your-tailnet.ts.net`,
+  resource `https://your-host.your-tailnet.ts.net/mcp`, scope `tower.read`.
 - Clients: `tower-chatgpt` (ChatGPT) and `tower-claude` (claude.ai). A client
   entry may list exact `redirect_uris` (claude.ai: `https://claude.ai/api/mcp/auth_callback`);
   without them it may use only ChatGPT's redirect forms below.

@@ -30,7 +30,7 @@ MCP calls fail. Hence a quiet window.
 
 ```bash
 # 0. preconditions
-cd /home/patrick/code/ai-team-sync
+cd ~/code/ai-team-sync
 git status --short --untracked-files=no      # must be empty
 git log -1 --oneline                          # note PREV=<sha> for rollback
 cp ~/.claude/settings.json ~/.claude/settings.json.pre-3677
@@ -75,7 +75,7 @@ In a Claude Code session STARTED after step 2 (old sessions keep the old
 ## Rollback
 
 ```bash
-cd /home/patrick/code/ai-team-sync
+cd ~/code/ai-team-sync
 git checkout "$PREV"        # or revert the merge on main, then check out main
 scripts/deploy.sh           # old code; its installer leaves the new group in place
 # remove the new PreToolUse group (otherwise each ATS MCP call logs a harmless

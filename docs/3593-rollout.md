@@ -16,7 +16,7 @@ traced from how each changed module is actually loaded on tower (checked
 | `ats` CLI | per invocation | per invocation | next invocation |
 
 Every one of them runs from the pipx venv `~/.local/share/pipx/venvs/ai-team-sync`,
-which is a non-editable COPY (`direct_url.json`: `file:///home/patrick/code/ai-team-sync`,
+which is a non-editable COPY (`direct_url.json`: `file:///home/user/code/ai-team-sync`,
 `dir_info: {}`), stamped `COMMIT = "1a3ed91"`, `DIRTY = True`,
 `BUILT_AT = 2026-10-31T13:06:09-07:00`. None of the #3593 code is in it (no
 `_IN_PROCESS_TOKENS`, no `CAPABILITY_DIR_NAME`). The worktree is not what any
