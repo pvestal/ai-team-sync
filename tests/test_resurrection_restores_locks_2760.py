@@ -1081,7 +1081,7 @@ async def test_a_contender_cannot_enter_while_the_winners_transaction_is_open(
     assert contender.status_code == 200, f"contention surfaced as an error: {contender.text}"
     assert contender.json()["restoration_outcome"] == "concurrent", contender.json()
     assert contender.json()["locks_restored"] == []
-    assert elapsed < 1.0, (
+    assert elapsed < 4.0, (
         f"the contender waited {elapsed:.2f}s — it reached the database write lock")
 
     assert winner_resp.status_code == 200, winner_resp.text
@@ -1117,7 +1117,8 @@ async def test_an_unrelated_session_is_not_stalled_by_a_restoration_contender(
 
     assert {r.status_code for r in contenders} == {200}, [r.text for r in contenders]
     assert all(r.json()["restoration_outcome"] == "concurrent" for r in contenders)
-    assert elapsed < 1.0, f"three contenders took {elapsed:.2f}s"
+    # Reaching the write lock costs the 5 s driver busy timeout; 4 s still catches it.
+    assert elapsed < 4.0, f"three contenders took {elapsed:.2f}s"
 
     rows = (await probe.execute(
         select(ScopeLock).where(ScopeLock.session_id == sid))).scalars().all()
