@@ -394,7 +394,7 @@ async def test_a_pause_from_before_the_upgrade_starts_its_clock_at_the_upgrade(
 
 
 async def test_a_session_paused_before_the_upgrade_can_be_released(client, db_session, echo):
-    """2026-12-23: his Release on #3519 was refused twice as "changed while being released". SQLite's CURRENT_TIMESTAMP
+    """A release was refused twice as "changed while being released". SQLite's CURRENT_TIMESTAMP
     has no fraction; the guarded write compares the text SQLAlchemy writes, which has one, so it never matched."""
     from sqlalchemy import text
     from ai_team_sync.database import PAUSED_AT_BACKFILL_SQL, PAUSED_AT_FORMAT_SQL

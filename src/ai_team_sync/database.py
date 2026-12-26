@@ -148,7 +148,7 @@ async_session = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit
 PAUSED_AT_BACKFILL_SQL = ("UPDATE sessions SET paused_at = CURRENT_TIMESTAMP "
                           "WHERE status = 'paused' AND paused_at IS NULL")
 # SQLite's CURRENT_TIMESTAMP writes 'YYYY-MM-DD HH:MM:SS'; SQLAlchemy writes and compares the same time with
-# '.000000'. A backfilled row therefore never equalled itself in the guarded release (2026-12-23, #3519).
+# '.000000'. A backfilled row therefore never equalled itself in the guarded release.
 PAUSED_AT_FORMAT_SQL = "UPDATE sessions SET paused_at = paused_at || '.000000' WHERE length(paused_at) = 19"
 
 

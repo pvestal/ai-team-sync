@@ -194,7 +194,7 @@ probes = [
 [restart_gate.units."anime-studio".bootstrap]
 port = 8401
 unix_socket = "/run/anime-studio/operator-ui.sock"   # the operator UI listener, if in use
-jobs = { kind = "sql", dsn = "postgresql://app_user@127.0.0.1:5432/anime_production", queries = {
+jobs = { kind = "sql", dsn = "postgresql://app_user@127.0.0.1:5432/app_db", queries = {
   generating_shots = "SELECT count(*) FROM shots WHERE status IN ('generating', 'video_generating')",
   claimed_blitz_jobs = "SELECT count(*) FROM keyframe_blitz_queue WHERE status = 'claimed'",
   open_regenerate_dispatches = "SELECT count(*) FROM regenerate_dispatch_requests WHERE finalized_at IS NULL" } }

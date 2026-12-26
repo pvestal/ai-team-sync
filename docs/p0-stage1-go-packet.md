@@ -374,7 +374,7 @@ Evidence key (raw logs in the rehearsal scratchpad, `stage1/logs/`):
 
 This section supersedes sections 1, 3 and 9 where they conflict. Sections 2, 4-7
 still apply, with `f5cb28b` read as `1b094ed`. Evidence:
-`~/Documents/anime-studio-audit/2026-10-14-ats-p0-owner/`.
+`<audit-directory>/`.
 
 ### 10.1 Candidate
 

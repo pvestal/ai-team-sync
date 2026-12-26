@@ -3,12 +3,11 @@
 
 Until this module a Claude Code session saw its ATS inbox only when it was already acting: at the
 operator's next prompt (hooks/override_inbox), in the reply of an ATS tool call, or on an explicit
-message_inbox call. Measured 2026-12-22: of 263 notes from the ChatGPT connector, 128 waited 1 to 10
-minutes and 23 were never shown; a note sent to an idle session was delivered when he typed.
+message_inbox call. Without a wake, a note to an idle session waits until the operator next types.
 
 Three entries in ~/.claude/settings.json (scripts/install-claude-hooks.py --inbox-wake on): the two below
 under ``Stop``, and the waiter once more under ``SessionStart``. Without that third one a newly opened session
-had no waiter until its first turn ended, so a note sent before he typed reached nobody (seen 2026-12-23).
+had no waiter until its first turn ended, so a note sent before he typed reached nobody.
 
   inbox_wake stop    Turn end. A message that has never been shown is delivered now: the hook answers
                      {"decision": "block", "reason": <the inbox note>} and the session takes one more
