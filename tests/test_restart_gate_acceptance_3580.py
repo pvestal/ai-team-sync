@@ -37,8 +37,8 @@ import pytest
 
 HERE = Path(__file__).resolve().parent
 SRC = HERE.parent / "src"
-DEFAULT_INFLIGHT = ("/home/patrick/.config/superpowers/worktrees/anime-studio/"
-                    "feat-3580-inflight-drain/packages/core/inflight.py")
+DEFAULT_INFLIGHT = os.path.expanduser("~/.config/superpowers/worktrees/anime-studio/"
+                                      "feat-3580-inflight-drain/packages/core/inflight.py")
 INFLIGHT_PY = os.environ.get("ANIME_STUDIO_INFLIGHT", DEFAULT_INFLIGHT)
 TOKEN = "acceptance-" + uuid.uuid4().hex
 SWEEP_S = 1.0

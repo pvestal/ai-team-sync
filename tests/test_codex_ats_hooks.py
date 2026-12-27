@@ -28,7 +28,7 @@ def _input(cid: str = "codex-life-1111", **overrides) -> RegistrationInput:
     values = {
         "lifecycle_session_id": cid,
         "agent": "codex",
-        "cwd": "/home/patrick/Documents",
+        "cwd": "/home/user/Documents",
         "hook_event_name": "SessionStart",
         "model": "gpt-5.6-sol",
         "source": "startup",
@@ -139,7 +139,7 @@ async def test_prompt_stage_recovers_sessionstart_rest_race(client, monkeypatch)
         client,
         {
             "session_id": data.lifecycle_session_id,
-            "cwd": "/home/patrick/Documents",
+            "cwd": "/home/user/Documents",
             "hook_event_name": "UserPromptSubmit",
             "model": data.model,
             "prompt": "Give me the current Anime Studio status, blockers and recommendations.",
@@ -169,7 +169,7 @@ async def test_generic_codex_session_registers_but_remains_unscoped(client):
             client,
             {
                 "session_id": "generic-codex",
-                "cwd": "/home/patrick/Documents",
+                "cwd": "/home/user/Documents",
                 "prompt": "what is 2+2?",
             },
             agent="codex",

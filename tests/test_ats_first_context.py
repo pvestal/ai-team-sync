@@ -28,7 +28,7 @@ def test_request_target_resolves_governed_project_name():
 
     target = resolve_request_target(
         "Give me the current Anime Studio status, blockers and recommendations.",
-        cwd="/home/patrick/Documents",
+        cwd="/home/user/Documents",
         governed_roots=[ANIME_ROOT, ECHO_ROOT],
     )
 
@@ -62,7 +62,7 @@ def test_request_target_leaves_generic_conversation_unscoped():
     assert (
         resolve_request_target(
             "Help me rewrite this sentence.",
-            cwd="/home/patrick/Documents",
+            cwd="/home/user/Documents",
             governed_roots=[ANIME_ROOT, ECHO_ROOT],
         )
         is None
@@ -478,7 +478,7 @@ async def test_generic_prompt_does_not_call_ats_context_api(monkeypatch):
         NoCalls(),
         {
             "session_id": "generic-session",
-            "cwd": "/home/patrick/Documents",
+            "cwd": "/home/user/Documents",
             "prompt": "Help me rewrite this sentence.",
         },
     )

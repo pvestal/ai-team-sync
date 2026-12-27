@@ -589,7 +589,7 @@ async def test_production_rows_are_scrubbed_of_credentials_and_paths(env, secret
     ({"scope": {"nested": [{"api_key": "k-0123456789"}]}}, "k-0123456789"),
     ({"reason": 'body {"token": "jsonsecret0001", "x": 1}'}, "jsonsecret0001"),
     ({"reason": '{"chat_id": 987654321}'}, "987654321"),
-    ({"reason": "see /home/patrick/private/job.log"}, "/home/patrick/private"),
+    ({"reason": "see /home/user/private/job.log"}, "/home/user/private"),
     ({"reason": "see /proc/self/environ"}, "/proc/self"),
 ])
 def test_scrub_is_key_aware_and_covers_json_text_and_paths(value, leak):
@@ -599,17 +599,17 @@ def test_scrub_is_key_aware_and_covers_json_text_and_paths(value, leak):
 
 
 def test_echo_text_keeps_repo_citations_but_not_other_paths():
-    s = tower.scrub("fix /opt/tower-echo-brain/src/core/x.py; log /home/patrick/private/a.log; "
+    s = tower.scrub("fix /opt/tower-echo-brain/src/core/x.py; log /home/user/private/a.log; "
                     "escape /opt/anime-studio/../../etc/passwd", paths=False)
     assert "echo:src/core/x.py" in s
-    assert "/home/patrick/private" not in s and "etc/passwd" not in s
+    assert "/home/user/private" not in s and "etc/passwd" not in s
 
 
 async def test_task_run_error_paths_are_withheld(env):
-    env["rows"] = [{"error": "crashed reading /home/patrick/private/job.log", "id": 1}]
+    env["rows"] = [{"error": "crashed reading /home/user/private/job.log", "id": 1}]
     async with serve() as http:
         res = await call(http, "tower_task_runs", {"task_id": 1})
-    assert "/home/patrick/private" not in text(res) and "<path>" in text(res)
+    assert "/home/user/private" not in text(res) and "<path>" in text(res)
 
 
 # ---- service_state ----------------------------------------------------------------------------
@@ -899,9 +899,9 @@ def test_r3_unicode_and_space_paths_are_withheld(value, leak):
 
 def test_r3_echo_text_keeps_routes_and_repo_labels_but_not_paths_after_them():
     s = tower.scrub("GET /api/tower-tasks/3787 then read /opt/tower-echo-brain/src/x.py "
-                    "near /home/patrick/secret dir/a.txt", paths=False)
+                    "near /home/user/secret dir/a.txt", paths=False)
     assert "/api/tower-tasks/3787" in s and "echo:src/x.py" in s
-    assert "secret dir" not in s and "/home/patrick" not in s
+    assert "secret dir" not in s and "/home/user" not in s
 
 
 async def test_r3_malformed_calls_spend_the_limit_and_are_audited(env, monkeypatch):

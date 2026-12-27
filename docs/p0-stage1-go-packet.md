@@ -135,7 +135,7 @@ cp -a /opt/tower-echo-brain/.git/hooks /opt/tower-echo-brain/.git/hooks.bak-$ts
 **S2 Install.**
 
 - Get a clean f5cb28b tree, either by ff `main` to f5cb28b in
-  `/home/patrick/code/ai-team-sync` (D2) or from a clean clone.
+  `~/code/ai-team-sync` (D2) or from a clean clone.
 - Write `src/ai_team_sync/_build_stamp.py` with the stamp lines from deploy.sh.
 - Run `pipx install --force '<tree>[console]'`.
 - Verify: the venv's
@@ -187,15 +187,15 @@ cp -a /opt/tower-echo-brain/.git/hooks /opt/tower-echo-brain/.git/hooks.bak-$ts
 ```json
 "PreToolUse": [
   { "matcher": "Bash|mcp__.*", "hooks": [
-      { "type": "command", "command": "/home/patrick/.claude/hooks/curate-gate.sh", "timeout": 5 } ] },
+      { "type": "command", "command": "~/.claude/hooks/curate-gate.sh", "timeout": 5 } ] },
   { "matcher": "Edit|Write|MultiEdit|NotebookEdit", "hooks": [
       { "type": "command", "timeout": 30, "onFailure": "block",
-        "command": "/home/patrick/.local/share/pipx/venvs/ai-team-sync/bin/python -m ai_team_sync.hooks.pre_tool_use_lockcheck" } ] },
+        "command": "~/.local/share/pipx/venvs/ai-team-sync/bin/python -m ai_team_sync.hooks.pre_tool_use_lockcheck" } ] },
   { "matcher": "Bash", "hooks": [
       { "type": "command", "timeout": 180, "onFailure": "block",
-        "command": "/home/patrick/.local/share/pipx/venvs/ai-team-sync/bin/python -m ai_team_sync.hooks.pre_tool_use_bashguard" },
+        "command": "~/.local/share/pipx/venvs/ai-team-sync/bin/python -m ai_team_sync.hooks.pre_tool_use_bashguard" },
       { "type": "command", "timeout": 30, "onFailure": "block",
-        "command": "/home/patrick/.local/share/pipx/venvs/ai-team-sync/bin/python -m ai_team_sync.hooks.pre_tool_use_restart_guard" } ] }
+        "command": "~/.local/share/pipx/venvs/ai-team-sync/bin/python -m ai_team_sync.hooks.pre_tool_use_restart_guard" } ] }
 ]
 ```
 
@@ -316,7 +316,7 @@ The proven `safe-restart` mechanics, on a disposable unit (R4):
 ## 8. Operator decisions needed
 
 - **D1.** GO or NO-GO for Stage 1.
-- **D2.** Install source: ff `main` to f5cb28b in /home/patrick/code/ai-team-sync
+- **D2.** Install source: ff `main` to f5cb28b in ~/code/ai-team-sync
   (pipx metadata already points there), or a clean clone.
 - **D3.** `[restart_gate]` in Stage 1: none (recommended), or all five units
   configured with signed waivers.
@@ -374,7 +374,7 @@ Evidence key (raw logs in the rehearsal scratchpad, `stage1/logs/`):
 
 This section supersedes sections 1, 3 and 9 where they conflict. Sections 2, 4-7
 still apply, with `f5cb28b` read as `1b094ed`. Evidence:
-`/home/patrick/Documents/anime-studio-audit/2026-10-14-ats-p0-owner/`.
+`<audit-directory>/`.
 
 ### 10.1 Candidate
 

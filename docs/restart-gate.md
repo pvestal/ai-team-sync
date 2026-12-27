@@ -45,9 +45,9 @@ waits, bounded; the restart itself still waits for zero.
 
 ### What cannot be enforced (and is not claimed)
 
-- **The operator's own terminal**, and any root or sudo shell. `patrick` has
-  `NOPASSWD: /usr/bin/systemctl restart *` and `stop *`, `/bin/kill`, `/usr/bin/pkill` and
-  `killall *` (`sudo -n -l`). The OS lets this account restart any unit with no gate.
+- **The operator's own terminal**, and any root or sudo shell. If the account that
+  runs agents can use `sudo` without a password for service control or process signals
+  (check with `sudo -n -l`), the OS lets it restart any unit with no gate.
 - **Anything outside the hook's single path.** The hook sees only the command string an
   agent passes to Claude Code's Bash tool. It does not see:
   - commands inside a script file (`bash deploy.sh`)
@@ -87,8 +87,8 @@ waits, bounded; the restart itself still waits for zero.
 
 ### What a real OS boundary would take
 
-1. Remove the blanket `NOPASSWD: systemctl restart|stop *`, `kill`, `pkill` and `killall`
-   grants for `patrick` from sudoers.
+1. Remove any blanket passwordless sudo grant for service control or process signals from
+   the account that runs agents.
 2. Add a polkit rule (`org.freedesktop.systemd1.manage-units`) that denies governed units
    to everyone except one dedicated account or a small setuid-free helper.
 3. Make that helper the only restart path. It would take the lease itself.
@@ -180,7 +180,7 @@ scope = "system"
 health_url = "http://127.0.0.1:8401/api/system/health"
 drain_url = "http://127.0.0.1:8401/api/system/drain"
 release_url = "http://127.0.0.1:8401/api/system/drain/release"
-drain_token_file = "/home/patrick/.config/ai-team-sync/drain_token"   # 0600; same value as anime-studio's ATS_DRAIN_TOKEN
+drain_token_file = "~/.config/ai-team-sync/drain_token"   # 0600; same value as anime-studio's ATS_DRAIN_TOKEN
 lease_ttl_s = 360          # must exceed drain_wait_s + restart_timeout_s + verify_timeout_s + 10
 drain_wait_s = 60
 restart_timeout_s = 150
@@ -194,7 +194,7 @@ probes = [
 [restart_gate.units."anime-studio".bootstrap]
 port = 8401
 unix_socket = "/run/anime-studio/operator-ui.sock"   # the operator UI listener, if in use
-jobs = { kind = "sql", dsn = "postgresql://patrick@127.0.0.1:5432/anime_production", queries = {
+jobs = { kind = "sql", dsn = "postgresql://app_user@127.0.0.1:5432/app_db", queries = {
   generating_shots = "SELECT count(*) FROM shots WHERE status IN ('generating', 'video_generating')",
   claimed_blitz_jobs = "SELECT count(*) FROM keyframe_blitz_queue WHERE status = 'claimed'",
   open_regenerate_dispatches = "SELECT count(*) FROM regenerate_dispatch_requests WHERE finalized_at IS NULL" } }

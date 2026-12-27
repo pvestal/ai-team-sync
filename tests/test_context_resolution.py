@@ -23,7 +23,7 @@ def test_shared_operator_config_resolves_project_without_client_env(tmp_path, mo
     monkeypatch.delenv("ATS_COORDINATED_REPOS", raising=False)
 
     target = resolve_request_target(
-        "Give me the Anime Studio status.", cwd="/home/patrick/Documents"
+        "Give me the Anime Studio status.", cwd="/home/user/Documents"
     )
 
     assert governed_roots() == ["/opt/anime-studio", "/opt/tower-echo-brain"]

@@ -291,7 +291,8 @@ async def test_9_5000_paths_by_50_locks_stays_well_under_the_hook_timeout(client
         timings[label] = time.perf_counter() - t
         assert resp.status_code == 200
     print("reader timings (s):", {k: round(v, 2) for k, v in timings.items()})
-    assert max(timings.values()) < 3.0, timings
+    # ~1 s on a workstation, ~3 s on a shared CI runner; the CLI gives up at 10 s.
+    assert max(timings.values()) < 6.0, timings
 
 
 # ── MCP whos_editing ──────────────────────────────────────────────────────

@@ -39,7 +39,7 @@ Immediate off switch that needs no settings edit and takes effect in running ses
   already shown keeps its existing reminders (next prompt, ATS tool replies) until it is acknowledged.
 - **Bounded wakes.** At most 20 idle wakes per session in any hour by default. The bound exists to stop
   two agents waking each other without end; it is meant never to be met by ordinary coordination (the
-  first value, 4, was used up in eight minutes on 2026-12-22 and held notes for up to an hour). The limit
+  low first value was used up within minutes and held notes back). The limit
   is read on every poll: write a number into `~/.config/ai-team-sync/inbox-wake.max-per-hour` and every
   running waiter uses it within 20 seconds. A message over the allowance stays pending and is delivered
   at the next turn end or prompt. To release a session that is being held now, empty

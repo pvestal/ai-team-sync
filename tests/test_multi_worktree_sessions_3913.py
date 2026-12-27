@@ -713,6 +713,11 @@ def test_commit_that_succeeds_before_a_maintenance_failure_is_reported_as_a_succ
     admin = _break_worktree_metadata(world)
     env = world.env(CID)
     _git(world.repos["echo"], "config", "gc.auto", "1", env=env)
+    # Newer git defaults to a maintenance strategy that does not run gc here, and
+    # may detach it, where its errors are never seen.
+    for key, value in (("maintenance.strategy", "gc"), ("gc.autoDetach", "false"),
+                       ("maintenance.autoDetach", "false")):
+        _git(world.repos["echo"], "config", key, value, env=env)
     done = world.edit_commit("echo-wt1", "src/a.py")
     # The real git failure, reproduced: maintenance failed, after the commit.
     assert "failed to run reflog" in done.stderr or "task 'gc' failed" in done.stderr, done.stderr

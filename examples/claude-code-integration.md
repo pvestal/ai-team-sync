@@ -16,7 +16,7 @@ ats session start -s "src/auth/**" -s "migrations/" -d "Refactoring auth to JWT 
 ```
 
 Your teammates see a notification in Slack/Telegram/VS Code:
-> Patrick started working on `src/auth/**, migrations/` with claude-code
+> Alex started working on `src/auth/**, migrations/` with claude-code
 
 ### During the session
 

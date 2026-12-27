@@ -163,8 +163,8 @@ not installed as a Cursor hook and does not prove vendor enforcement.
 ## MCP identity and configuration isolation
 
 Relevant existing endpoints (do not give the child their whole surfaces):
-ATS stdio `/home/patrick/.local/bin/ats-mcp`; Tower operations stdio
-`/home/patrick/.local/bin/tower-ops-mcp`; Echo SSE
+ATS stdio `~/.local/bin/ats-mcp`; Tower operations stdio
+`~/.local/bin/tower-ops-mcp`; Echo SSE
 `http://localhost:8309/mcp-sse/sse`. Tower operations includes mutation and is not
 admissible wholesale. Broker exposes only `get_tower_task` from canonical Echo
 and the six ATS reads above; parent preloads applicable cross-session history.

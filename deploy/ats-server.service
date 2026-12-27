@@ -11,7 +11,7 @@
 # and a system unit's WorkingDirectory silently opens a DIFFERENT database.
 [Unit]
 Description=ai-team-sync coordination server (ats-server) — agent change-management API
-Documentation=https://github.com/patrickv77/ai-team-sync
+Documentation=https://github.com/pvestal/ai-team-sync
 After=network.target
 
 [Service]

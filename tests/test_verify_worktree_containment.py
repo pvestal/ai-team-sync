@@ -359,7 +359,7 @@ def _run_verify(runner, spawn, worker="claude-code", mode="VERIFY"):
         subprocess.run = dispatch
         result = runner.invoke(c.cli, [
             "delegate", "--parent-session", PARENT, "--worker", worker,
-            "--mode", mode, "--repo", "/home/patrick/code/ai-team-sync",
+            "--mode", mode, "--repo", "/home/user/code/ai-team-sync",
             "--objective", "review the actual diff",
             "--acceptance", "citations",
         ])

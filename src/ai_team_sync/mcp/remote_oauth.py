@@ -41,7 +41,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlencode
 
-PUBLIC_BASE = os.environ.get("ATS_REMOTE_PUBLIC_BASE", "https://tower.tail5aaf78.ts.net").rstrip("/")
+PUBLIC_BASE = os.environ.get("ATS_REMOTE_PUBLIC_BASE", "http://127.0.0.1:8402").rstrip("/")
 SCOPE = "tower.read"
 CODE_TTL_S = 120
 ACCESS_TTL_S = 3600

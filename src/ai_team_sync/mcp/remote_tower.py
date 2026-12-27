@@ -140,7 +140,7 @@ _SECRET_JSON_CONTAINER = re.compile(
 # Repo citations in Echo task text stay readable as repo-relative labels;
 # every other absolute path is withheld.
 _REPO_ROOTS = (("/opt/tower-echo-brain/", "echo:"), ("/opt/anime-studio/", "anime-studio:"),
-               ("/home/patrick/code/ai-team-sync/", "ai-team-sync:"))
+               (os.path.expanduser("~/code/ai-team-sync/"), "ai-team-sync:"))
 
 
 _REPO_TOKEN = re.compile(

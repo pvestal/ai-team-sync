@@ -30,7 +30,7 @@
 
 set -uo pipefail
 
-ATS_REPO="${ATS_REPO:-/home/patrick/code/ai-team-sync}"
+ATS_REPO="${ATS_REPO:-$HOME/code/ai-team-sync}"
 ECHO_REPO="${ECHO_REPO:-/opt/tower-echo-brain}"
 ATS_URL="${ATS_SERVER_URL:-http://localhost:8400}"
 ECHO_URL="${ECHO_BRAIN_URL:-http://localhost:8309}"
