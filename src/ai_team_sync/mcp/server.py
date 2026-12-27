@@ -2003,7 +2003,7 @@ async def _call_tool_impl(name: str, arguments: dict[str, Any]) -> list[TextCont
                         "Delivery is unconfirmed until the recipient acknowledges it. "
                         "Use message_status to monitor."))]
                 if name == "message_inbox":
-                    from ai_team_sync.hooks.override_inbox import format_message_inbox
+                    from ai_team_sync.hooks.override_inbox import format_message_inbox, shown_messages
 
                     response = await client.get(
                         f"{SERVER_URL}/api/sessions/{active_session_id}/messages",
@@ -2013,7 +2013,7 @@ async def _call_tool_impl(name: str, arguments: dict[str, Any]) -> list[TextCont
                     note = format_message_inbox(rows)
                     if note:
                         surface_id = f"mcp-inbox-{secrets.token_hex(16)}"
-                        for row in rows:
+                        for row in shown_messages(rows):
                             try:
                                 await client.post(
                                     f"{SERVER_URL}/api/messages/{row['id']}/surface",

@@ -221,6 +221,12 @@ def owner_alive(who: tuple[int, str] | None) -> bool:
     return bool(who) and _started(who[0]) == who[1]
 
 
+def _targets(cid: str, session_id: str, token: str) -> list[tuple[str, str]]:
+    """This conversation's current session first, then any other open session it holds."""
+    from ai_team_sync.hooks.override_inbox import other_held_sessions
+    return [(session_id, token)] + other_held_sessions(cid, session_id)
+
+
 def note(rows: list[dict], *, woke: bool) -> str:
     from ai_team_sync.hooks.override_inbox import format_message_inbox
     how = WAKE_NOTE_MARK if woke else "Delivered by the ATS turn-end hook."
@@ -295,14 +301,18 @@ def stop(payload: dict, out=None) -> int:
     who = _identity(payload)
     if who is None:
         return 0
-    session_id, token, _cid = who
+    session_id, token, cid = who
     import httpx
+    from ai_team_sync.hooks.override_inbox import SHOWN
     with httpx.Client(timeout=2) as client:
-        rows, _status = _inbox(client, session_id, token)
-        mine = [row for row in never_shown(rows) if claim(session_id, row["id"], STOP_CHANNEL)]
-        if not mine:
+        for target, secret in _targets(cid, session_id, token):
+            rows, _status = _inbox(client, target, secret)
+            mine = [row for row in never_shown(rows)[:SHOWN] if claim(target, row["id"], STOP_CHANNEL)]
+            if mine:
+                _surface(client, target, secret, mine, STOP_CHANNEL)
+                break
+        else:
             return 0
-        _surface(client, session_id, token, mine, STOP_CHANNEL)
     out.write(json.dumps({"decision": "block", "reason": note(mine, woke=False)}))
     out.flush()
     return 0
@@ -322,7 +332,7 @@ def wait(payload: dict, err=None, *, sleep=time.sleep, clock=time.time) -> int:
     process = owner()
     if who is None or process is None:
         return 0
-    session_id, token, _cid = who
+    session_id, token, cid = who
     mine = take_waiter(session_id)
     poll = max(1.0, _number("ATS_INBOX_WAKE_POLL_S", POLL_S))
     beat = max(poll, _number("ATS_INBOX_WAKE_HEARTBEAT_S", HEARTBEAT_S))
@@ -339,22 +349,30 @@ def wait(payload: dict, err=None, *, sleep=time.sleep, clock=time.time) -> int:
                     last_beat = clock()
                     client.post(f"{_server()}/api/sessions/{session_id}/heartbeat")
                 rows, status = _inbox(client, session_id, token)
+                target, secret = session_id, token
+                if rows is not None and not never_shown(rows):
+                    for other, held in _targets(cid, session_id, token)[1:]:
+                        more, _ = _inbox(client, other, held)
+                        if never_shown(more):
+                            rows, target, secret = more, other, held
+                            break
             except Exception:
                 continue                   # ATS is restarting or unreachable: keep waiting quietly
             if rows is None:
                 if status in (403, 404):
                     return 0               # the ATS session was completed or its capability is gone
                 continue
-            fresh = never_shown(rows)
+            from ai_team_sync.hooks.override_inbox import SHOWN
+            fresh = never_shown(rows)[:SHOWN]
             if not fresh or wakes_in_window(session_id, clock()) >= wake_limit():
                 continue                   # nothing new, or the allowance is used: it stays pending
             if not owner_alive(process) or not is_waiter(session_id, mine):
                 return 0
-            taken = [row for row in fresh if claim(session_id, row["id"], WAKE_CHANNEL)]
+            taken = [row for row in fresh if claim(target, row["id"], WAKE_CHANNEL)]
             if not taken:
                 continue
             record_wake(session_id, clock())
-            _surface(client, session_id, token, taken, WAKE_CHANNEL)
+            _surface(client, target, secret, taken, WAKE_CHANNEL)
             err.write(note(taken, woke=True) + "\n")
             err.flush()
             return 2

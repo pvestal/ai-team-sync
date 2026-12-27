@@ -77,15 +77,40 @@ def format_inbox(requests: list, session_id: str) -> str | None:
     return "\n".join(lines)
 
 
+SHOWN = 10
+
+
+def shown_messages(rows: list[dict]) -> list[dict]:
+    """The messages one notice prints: never-shown first, then oldest. Callers record a surface
+    receipt for exactly these, never for a message the notice left out."""
+    return sorted(rows, key=lambda r: bool(r.get("first_surfaced_at") or r.get("surface_count")))[:SHOWN]
+
+
+def other_held_sessions(cid: str, primary: str) -> list[tuple[str, str]]:
+    """(session id, capability) of the other open sessions this conversation itself holds. A
+    conversation that started a second session still receives the first one's mail. Sessions
+    registered for a subagent (they have a parent) keep their own mail."""
+    from ai_team_sync import session_pointer as sp
+    try:
+        held = [sid for sid, entry in sp.capability_entries(cid).items()
+                if sid != primary and entry["state"] == sp.CAP_OPEN and not entry["parent"]]
+        pairs = [(sid, sp.load_approval_token(sid, cid)) for sid in held]
+    except sp.CapabilityStoreError:
+        return []
+    return [(sid, token) for sid, token in pairs if token]
+
+
 def format_message_inbox(rows: list[dict]) -> str | None:
     """One copy per prompt; no message disappears before explicit acknowledgement."""
     if not rows:
         return None
     from ai_team_sync.external_reviewer import inbox_body
     lines = [f"ATS: {len(rows)} message(s) addressed to this session:"]
-    for row in rows[:10]:
+    for row in shown_messages(rows):
         lines.append(f"- Message {row['id']} from {row['sender_agent']} "
                      f"(session {row['sender_session_id']}): {inbox_body(row)}")
+    if len(rows) > SHOWN:
+        lines.append(f"{len(rows) - SHOWN} more not shown; acknowledge these, then read message_inbox again.")
     lines.append("Acknowledge each after reading with ATS acknowledge_message; "
                  "the sender otherwise sees delivery as unconfirmed.")
     return "\n".join(lines)
@@ -97,6 +122,29 @@ def format_missing_capability(session_id: str) -> str:
             "capability. At a safe pause, finish this ATS session, refresh the "
             "MCP client, and start a new ATS session. Ask senders to address the "
             "new session; old messages remain unacknowledged.")
+
+
+def _surface_other_sessions(server: str, cid: str, primary: str, payload: dict) -> None:
+    try:
+        import httpx
+        with httpx.Client(timeout=2) as client:
+            for other, token in other_held_sessions(cid, primary):
+                headers = {"X-ATS-Approval-Token": token}
+                response = client.get(f"{server}/api/sessions/{other}/messages", headers=headers)
+                rows = response.json() if response.status_code == 200 else []
+                note = format_message_inbox(rows if isinstance(rows, list) else [])
+                if not note:
+                    continue
+                print(f"ATS: also held by this conversation, session {other} "
+                      f"(pass session_id={other} to read or acknowledge):\n{note}")
+                sys.stdout.flush()
+                surface_id = f"claude-prompt-{payload.get('turn_id') or payload.get('prompt_id') or uuid.uuid4()}"
+                for row in shown_messages(rows):
+                    client.post(f"{server}/api/messages/{row['id']}/surface",
+                                json={"recipient_session_id": other, "channel": "claude_user_prompt_submit",
+                                      "surface_id": surface_id}, headers=headers)
+    except Exception:
+        pass  # best-effort: a later prompt retries
 
 
 def main() -> None:
@@ -162,7 +210,7 @@ def main() -> None:
         try:
             import httpx
             with httpx.Client(timeout=2) as client:
-                for row in messages:
+                for row in shown_messages(messages):
                     client.post(
                         f"{server}/api/messages/{row['id']}/surface",
                         json={"recipient_session_id": session_id,
@@ -173,6 +221,8 @@ def main() -> None:
             pass  # a later prompt retries; surfacing never fabricates receipt
     if missing_capability:
         print(format_missing_capability(session_id))
+    if not woken:
+        _surface_other_sessions(server, cid, session_id, payload)
     # #3774: the operator's Telegram answers to THIS session's own ask_operator questions.
     # Only a client holding this session's capability may read them (a forged or stale
     # ATS_SESSION_ID has no token), each question is read with its own delivery secret, and

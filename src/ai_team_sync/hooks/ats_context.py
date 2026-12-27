@@ -36,7 +36,7 @@ from ai_team_sync.hooks.session_registration import RegistrationInput, lifecycle
 from ai_team_sync.hooks.session_registration import ensure_session as ensure_registered_session
 from ai_team_sync.operator_config import OperatorConfigError
 from ai_team_sync.session_marker import AUTOREG_DESCRIPTION, is_autoregistered
-from ai_team_sync.hooks.override_inbox import format_message_inbox
+from ai_team_sync.hooks.override_inbox import format_message_inbox, shown_messages
 
 
 class ContextResolutionError(RuntimeError):
@@ -455,7 +455,7 @@ async def _codex_inbox(server_url: str, client: Any, payload: dict[str, Any]) ->
         return {"session_id": session_id, "token": token, "rows": []}
     prompt_id = str(payload.get("turn_id") or payload.get("prompt_id")
                     or payload.get("hook_event_id") or uuid.uuid4())
-    return {"note": note, "rows": rows, "session_id": session_id,
+    return {"note": note, "rows": shown_messages(rows), "session_id": session_id,
             "token": token, "surface_id": f"codex-prompt-{prompt_id}"}
 
 
