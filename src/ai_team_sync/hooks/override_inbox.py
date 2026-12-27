@@ -89,11 +89,13 @@ def shown_messages(rows: list[dict]) -> list[dict]:
 def other_held_sessions(cid: str, primary: str) -> list[tuple[str, str]]:
     """(session id, capability) of the other open sessions this conversation itself holds. A
     conversation that started a second session still receives the first one's mail. Sessions
-    registered for a subagent (they have a parent) keep their own mail."""
+    registered for a subagent (a parent link or a subagent pointer) keep their own mail."""
     from ai_team_sync import session_pointer as sp
     try:
+        subagents = sp.agent_pointer_sessions(cid)
         held = [sid for sid, entry in sp.capability_entries(cid).items()
-                if sid != primary and entry["state"] == sp.CAP_OPEN and not entry["parent"]]
+                if sid != primary and sid not in subagents
+                and entry["state"] == sp.CAP_OPEN and not entry["parent"]]
         pairs = [(sid, sp.load_approval_token(sid, cid)) for sid in held]
     except sp.CapabilityStoreError:
         return []

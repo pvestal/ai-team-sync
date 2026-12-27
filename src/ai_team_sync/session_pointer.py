@@ -956,6 +956,19 @@ def tool_caller(tool_use_id: str, cid: str | None) -> str | None:
     return agent
 
 
+def agent_pointer_sessions(cid: str) -> set[str]:
+    """Session ids any subagent of this client recorded as its own, with or without a parent link."""
+    root = _private_dir(AGENT_POINTER_DIR_NAME, create=False)
+    if root is None:
+        return set()
+    try:
+        entries = list(os.scandir(root / client_key((cid or "").strip())))
+    except OSError:
+        return set()
+    found = (_read_private_text(Path(e.path)) for e in entries if e.is_file(follow_symlinks=False))
+    return {text.strip() for text in found if text and text.strip()}
+
+
 def open_capability_sessions(cid: str | None = None) -> set[str]:
     """Sessions this client's keyring holds as OPEN (its own, not completed or
     revoked). set() when the keyring is missing or unreadable."""
